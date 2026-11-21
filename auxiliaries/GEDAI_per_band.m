@@ -1,4 +1,4 @@
-% [Generalized Eigenvalue De-Artifacting Intrument (GEDAI)]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI)]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -51,6 +51,29 @@ if nargin < 12 || isempty(smoothing_window_seconds)
     smoothing_window_seconds = Inf;
 end
 
+% Trace-normalize both refCOV and input data amplitude so GEVD eigenvalues
+% and SENSAI log-thresholds are strictly invariant to physical units (uV vs V vs T)
+% and arbitrary reference covariance scaling.
+refCOV_d = double(real(refCOV));
+refCOV_d = (refCOV_d + refCOV_d') / 2;
+ref_tr = trace(refCOV_d);
+if isfinite(ref_tr) && ref_tr > 0
+    refCOV_d = refCOV_d / ref_tr;
+end
+refCOV = cast(refCOV_d, 'like', eeg_data);
+
+amp_scale = sqrt(sum(var(double(eeg_data), 0, 2)));
+if ~isfinite(amp_scale) || amp_scale <= 0
+    cleaned_data = eeg_data;
+    artifacts_data = zeros(size(eeg_data), 'like', eeg_data);
+    SENSAI_score = 0;
+    artifact_threshold_out = 0;
+    ENOVA = 0;
+    return;
+end
+orig_class = class(eeg_data);
+eeg_data = cast(double(eeg_data) / amp_scale, orig_class);
+
 %% Pad and Epoch Data
 pnts_original = size(eeg_data, 2); 
 epoch_samples = round(srate * epoch_size);
@@ -89,6 +112,12 @@ if ~isinf(smoothing_window_seconds)
     
     window_centers = zeros(1, num_windows);
     optimal_threshold_per_window = zeros(1, num_windows);
+    window_log_prctile = zeros(1, num_windows);
+    if strcmpi(signal_type, 'meg')
+        percentile_threshold = 99;
+    else
+        percentile_threshold = 98;
+    end
     
     regularization_lambda = 0.05;
     reg_val = trace(refCOV) / N_EEG_electrodes;
@@ -102,7 +131,7 @@ if ~isinf(smoothing_window_seconds)
         if strcmp(artifact_threshold_type,'auto+'), noise_multiplier = 1; auto_scale = 1/3;
         elseif strcmp(artifact_threshold_type,'auto'), noise_multiplier = 3; auto_scale = 0.5;
         elseif strcmp(artifact_threshold_type,'auto-'), noise_multiplier = 3; auto_scale = 1.0;
-        elseif strncmp(char(artifact_threshold_type),'auto:',5), auto_scale = local_strength_to_sc(str2double(extractAfter(string(artifact_threshold_type),"auto:"))); noise_multiplier = 3 * auto_scale; else, noise_multiplier = 3; auto_scale = 0.5;
+        elseif strncmp(char(artifact_threshold_type),'auto:',5), auto_scale = GEDAI_strength_to_sc(str2double(extractAfter(string(artifact_threshold_type),"auto:"))); noise_multiplier = 3 * auto_scale; else, noise_multiplier = 3; auto_scale = 0.5;
         end
     else
         if isnumeric(artifact_threshold_type)
@@ -180,7 +209,7 @@ if ~isinf(smoothing_window_seconds)
         end
         
         if is_auto_threshold && (strcmpi(signal_type, 'eeg') || strcmpi(signal_type, 'meg'))
-            noise_multiplier = auto_scale * local_compute_z3_noise_multiplier( ...
+            noise_multiplier = auto_scale * GEDAI_compute_z3_noise_multiplier( ...
                 Eval_sub, Evec_sub, refCOV_reg, evecs_Template_cov, SSI_top_PCs, minThreshold, epoch_samples);
         end
         
@@ -216,6 +245,16 @@ if ~isinf(smoothing_window_seconds)
                 end
         end
         optimal_threshold_per_window(w) = optimal_artifact_threshold;
+        base_diag_w = (1 : (N_EEG_electrodes + 1) : N_EEG_electrodes^2)';
+        all_idx_w = base_diag_w + (0 : w_len - 1) * N_EEG_electrodes^2;
+        mags_w = abs(double(Eval_sub(all_idx_w(:))));
+        max_mag_w = max(mags_w);
+        if max_mag_w > 0
+            valid_mags_w = max(mags_w, max(1e-12 * max_mag_w, realmin('double')));
+            window_log_prctile(w) = prctile(log(valid_mags_w) + 100, percentile_threshold);
+        else
+            window_log_prctile(w) = 100;
+        end
         
         clear eeg_data_sub EEGdata_epoched_sub COV_sub Evec_sub Eval_sub;
     end
@@ -223,14 +262,19 @@ if ~isinf(smoothing_window_seconds)
     if num_windows > 1
         if num_windows >= 3
             optimal_threshold_per_window = smoothdata(optimal_threshold_per_window, 'movmean', 3);
+            window_log_prctile = smoothdata(window_log_prctile, 'movmean', 3);
         end
         padded_centers    = [1, window_centers, N_epochs];
         padded_thresholds = [optimal_threshold_per_window(1), optimal_threshold_per_window, optimal_threshold_per_window(end)];
+        padded_prctiles   = [window_log_prctile(1), window_log_prctile, window_log_prctile(end)];
         [unique_centers, unique_idx] = unique(padded_centers);
         unique_thresholds = padded_thresholds(unique_idx);
+        unique_prctiles   = padded_prctiles(unique_idx);
         artifact_threshold_array = interp1(unique_centers, unique_thresholds, 1:N_epochs, 'makima');
+        log_prctile_array        = interp1(unique_centers, unique_prctiles,   1:N_epochs, 'makima');
     else
         artifact_threshold_array = repmat(optimal_threshold_per_window, 1, N_epochs);
+        log_prctile_array        = repmat(window_log_prctile, 1, N_epochs);
     end
     artifact_threshold_array = max(minThreshold, min(maxThreshold, artifact_threshold_array));
     
@@ -240,6 +284,10 @@ if ~isinf(smoothing_window_seconds)
     artifact_threshold_2 = (artifact_threshold(1:end-1) + artifact_threshold(2:end)) / 2;
     if isempty(artifact_threshold_2)
         artifact_threshold_2 = artifact_threshold;
+    end
+    log_prctile_array_2 = (log_prctile_array(1:end-1) + log_prctile_array(2:end)) / 2;
+    if isempty(log_prctile_array_2)
+        log_prctile_array_2 = log_prctile_array;
     end
     
     % Pre-allocate outputs for chunked execution
@@ -251,7 +299,6 @@ if ~isinf(smoothing_window_seconds)
     SIGNAL_subspace_dist = zeros(1, N_epochs);
     NOISE_subspace_dist = zeros(1, N_epochs);
     Template_guess = evecs_Template_cov(:, 1:min(size(evecs_Template_cov, 2), SSI_top_PCs));
-    mean_thresh = mean(artifact_threshold_array);
     
     % Adapt chunk size to both epoch duration and channel-count-driven memory pressure.
     chunk_size = local_chunk_size(N_EEG_electrodes, epoch_samples, epoch_size, eeg_data);
@@ -280,49 +327,31 @@ if ~isinf(smoothing_window_seconds)
         end
         
         chunk_threshold = artifact_threshold_array(c_start:c_end);
-        [cleaned_chunk, artifacts_chunk, artifact_threshold_out] = clean_EEG(EEGdata_epoched_chunk, srate, epoch_size, chunk_threshold, refCOV, Eval_chunk, Evec_chunk, cosine_weights, signal_type, c_start, N_epochs, minThreshold);
+        chunk_log_prctile = log_prctile_array(c_start:c_end);
+        [cleaned_chunk, artifacts_chunk, artifact_threshold_out] = clean_EEG(EEGdata_epoched_chunk, srate, epoch_size, chunk_threshold, refCOV, Eval_chunk, Evec_chunk, cosine_weights, signal_type, c_start, N_epochs, minThreshold, chunk_log_prctile);
         
         cleaned_data_1(:, chunk_samples_start:chunk_samples_end) = cleaned_chunk;
         artifacts_data_1(:, chunk_samples_start:chunk_samples_end) = artifacts_chunk;
         
-        % Accumulate analytical SENSAI statistics locally
-        % Fast Hybrid Associative Double-QR for SENSAI statistics tracker
+        % Accumulate analytical SENSAI statistics using the same window-interpolated
+        % baseline log-percentile and per-epoch threshold used for cleaning (chunk-size invariant).
         base_diag = (1 : (N_EEG_electrodes + 1) : N_EEG_electrodes^2)';
         all_indices = base_diag + (0 : c_len-1) * N_EEG_electrodes^2;
         all_diagonals = Eval_chunk(all_indices(:));
-        magnitudes = abs(all_diagonals);
+        magnitudes = abs(double(all_diagonals));
         all_evals_chunk = reshape(magnitudes, N_EEG_electrodes, c_len);
-        max_mag_chunk = max(magnitudes);
-        if max_mag_chunk > 0
-            valid_mags_chunk = max(magnitudes, max(1e-12 * max_mag_chunk, 1e-30));
-        else
-            valid_mags_chunk = magnitudes(magnitudes > 0);
-        end
-        log_Eig_val_chunk = log(valid_mags_chunk) + 100;
-        
-        correction_factor = 1.00;
-        T1 = correction_factor * (105 - mean_thresh) / 100;
-        if strcmpi(signal_type, 'eeg')
-            percentile_threshold = 98;
-        elseif strcmpi(signal_type, 'meg')
-            percentile_threshold = 99;
-        end
-        if ~isempty(log_Eig_val_chunk)
-            Treshold_chunk = T1 * prctile(log_Eig_val_chunk, percentile_threshold);
-        else
-            Treshold_chunk = 0;
-        end
-        threshold_val = exp(Treshold_chunk - 100);
         
         T_proj = refCOV_reg * Template_guess;
         M_proj = size(Template_guess, 2);
-        tol_val = 1e-30;
+        tol_val = realmin('double');
         
         for i = 1:c_len
             global_epo_idx = c_start + i - 1;
+            T1_i = (105 - double(chunk_threshold(i))) / 100;
+            threshold_val_i = exp(T1_i * chunk_log_prctile(i) - 100);
             current_evals = all_evals_chunk(:, i);
             active_mask = current_evals > max(1e-7 * max(current_evals), tol_val);
-            bad_indices = (current_evals >= threshold_val) & active_mask;
+            bad_indices = (current_evals >= threshold_val_i) & active_mask;
             num_bad = sum(bad_indices);
             good_indices = (~bad_indices) & active_mask;
             num_good = sum(good_indices);
@@ -377,8 +406,7 @@ if ~isinf(smoothing_window_seconds)
                     s_bad = svd(Q_bad' * Template_guess);
                     NOISE_subspace_dist(global_epo_idx) = 0.12 * sum(s_bad.^6);
                 else
-                    evecs_noise = eye(N_EEG_electrodes, M_proj);
-                    NOISE_subspace_dist(global_epo_idx) = abs(det(evecs_noise' * Template_guess));
+                    NOISE_subspace_dist(global_epo_idx) = 0;
                 end
             end
         end
@@ -412,7 +440,8 @@ if ~isinf(smoothing_window_seconds)
         end
         
         chunk_threshold = artifact_threshold_2(c_start:c_end);
-        [cleaned_chunk, artifacts_chunk] = clean_EEG(EEGdata_epoched_chunk, srate, epoch_size, chunk_threshold, refCOV, Eval_chunk, Evec_chunk, cosine_weights, signal_type, c_start, N_epochs - 1, minThreshold);
+        chunk_log_prctile_2 = log_prctile_array_2(c_start:c_end);
+        [cleaned_chunk, artifacts_chunk] = clean_EEG(EEGdata_epoched_chunk, srate, epoch_size, chunk_threshold, refCOV, Eval_chunk, Evec_chunk, cosine_weights, signal_type, c_start, N_epochs - 1, minThreshold, chunk_log_prctile_2);
         
         cleaned_data_2(:, chunk_samples_start:chunk_samples_end) = cleaned_chunk;
         artifacts_data_2(:, chunk_samples_start:chunk_samples_end) = artifacts_chunk;
@@ -460,10 +489,10 @@ if ~isinf(smoothing_window_seconds)
     if num_epochs_enova > 0
         original_flat = reshape(original_epoched, [], num_epochs_enova);
         artifacts_flat = reshape(artifacts_epoched, [], num_epochs_enova);
-        var_orig = var(original_flat, 0, 1);
-        var_art = var(artifacts_flat, 0, 1);
+        var_orig = double(var(original_flat, 0, 1));
+        var_art = double(var(artifacts_flat, 0, 1));
         enova_per_epoch = zeros(1, num_epochs_enova);
-        valid = var_orig > 0;
+        valid = var_orig > max(1e-12 * max(var_orig), realmin('double'));
         enova_per_epoch(valid) = var_art(valid) ./ var_orig(valid);
         ENOVA = mean(enova_per_epoch);
     else
@@ -510,7 +539,7 @@ else
         if strcmp(artifact_threshold_type,'auto+'), noise_multiplier = 1; auto_scale = 1/3;
         elseif strcmp(artifact_threshold_type,'auto'), noise_multiplier = 3; auto_scale = 0.5;
         elseif strcmp(artifact_threshold_type,'auto-'), noise_multiplier = 3; auto_scale = 1.0;
-        elseif strncmp(char(artifact_threshold_type),'auto:',5), auto_scale = local_strength_to_sc(str2double(extractAfter(string(artifact_threshold_type),"auto:"))); noise_multiplier = 3 * auto_scale; else, noise_multiplier = 3; auto_scale = 0.5;
+        elseif strncmp(char(artifact_threshold_type),'auto:',5), auto_scale = GEDAI_strength_to_sc(str2double(extractAfter(string(artifact_threshold_type),"auto:"))); noise_multiplier = 3 * auto_scale; else, noise_multiplier = 3; auto_scale = 0.5;
         end
     else
         % Numeric input defines noise_multiplier linkage
@@ -563,110 +592,51 @@ else
     evecs_Template_cov = Vs(:, sidxS_Template_cov(1:SSI_top_PCs));
     
     
-    % --- Optimization Method Switch (Sliding Window) ---
-    % smoothing_window_seconds controls the sliding window size.
-    % Inf (default) means use the entire file as one window (no sliding = original global behavior).
-    if nargin < 12 || isempty(smoothing_window_seconds)
-        smoothing_window_seconds = Inf;
-    end
-    if isinf(smoothing_window_seconds)
-        window_seconds = N_epochs * epoch_size; % effectively the whole file
-    else
-        window_seconds = smoothing_window_seconds;
-    end
-    window_epochs = max(1, round(window_seconds / epoch_size));
-    step_epochs = max(1, round(window_epochs / 2));
+    % --- Global Single-Window Optimization ---
+    Eval_sub = Eval;
+    Evec_sub = Evec;
+    COV_sub = COV;
     
-    num_windows = max(1, ceil((N_epochs - window_epochs) / step_epochs) + 1);
-    if N_epochs <= window_epochs
-        num_windows = 1;
-        window_epochs = N_epochs;
+    if is_auto_threshold && (strcmpi(signal_type, 'eeg') || strcmpi(signal_type, 'meg'))
+        noise_multiplier = auto_scale * GEDAI_compute_z3_noise_multiplier( ...
+            Eval_sub, Evec_sub, refCOV_reg, evecs_Template_cov, SSI_top_PCs, minThreshold, epoch_samples);
     end
     
-    window_centers = zeros(1, num_windows);
-    optimal_threshold_per_window = zeros(1, num_windows);
-    
-    for w = 1:num_windows
-        idx_start = (w - 1) * step_epochs + 1;
-        idx_end = min(N_epochs, idx_start + window_epochs - 1);
+    switch optimization_type
+        case 'parabolic'
+            [optimal_artifact_threshold] = SENSAI_fminbnd(minThreshold, maxThreshold, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
         
-        % Ensure the last window is reasonably sized
-        if w == num_windows && (idx_end - idx_start + 1) < window_epochs/2 && num_windows > 1
-            idx_start = max(1, N_epochs - window_epochs + 1);
-            idx_end = N_epochs;
-        end
-        
-        window_centers(w) = (idx_start + idx_end) / 2;
-        
-        Eval_sub = Eval(:,:,idx_start:idx_end);
-        Evec_sub = Evec(:,:,idx_start:idx_end);
-        COV_sub = COV(:,:,idx_start:idx_end);
-        
-        if is_auto_threshold && (strcmpi(signal_type, 'eeg') || strcmpi(signal_type, 'meg'))
-            noise_multiplier = auto_scale * local_compute_z3_noise_multiplier( ...
-                Eval_sub, Evec_sub, refCOV_reg, evecs_Template_cov, SSI_top_PCs, minThreshold, epoch_samples);
-        end
-        
-        switch optimization_type
-            case 'parabolic'
-                [optimal_artifact_threshold] = SENSAI_fminbnd(minThreshold, maxThreshold, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
+        case 'grid' % Restored grid search functionality
+            automatic_thresholding_step_size = 1/3;
+            AutomaticThresholdSweep = minThreshold:automatic_thresholding_step_size:maxThreshold;
             
-            case 'grid' % Restored grid search functionality
-                automatic_thresholding_step_size = 1/3;
-                AutomaticThresholdSweep = minThreshold:automatic_thresholding_step_size:maxThreshold;
-                
-                SIGNAL_subspace_similarity = zeros(1, length(AutomaticThresholdSweep));
-                NOISE_subspace_similarity = zeros(1, length(AutomaticThresholdSweep));
-                SENSAI_score = zeros(1, length(AutomaticThresholdSweep));
-                if parallelize
-                    parfor threshold_index=1:length(AutomaticThresholdSweep)
-                        artifact_threshold_iter = AutomaticThresholdSweep(threshold_index);
-                        % Call SENSAI function
-                        [SIGNAL_subspace_similarity(threshold_index), NOISE_subspace_similarity(threshold_index), SENSAI_score(threshold_index)] = SENSAI(artifact_threshold_iter, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
-                    end
-                else
-                    for threshold_index=1:length(AutomaticThresholdSweep)
-                        artifact_threshold_iter = AutomaticThresholdSweep(threshold_index);
-                        % Call SENSAI function
-                        [SIGNAL_subspace_similarity(threshold_index), NOISE_subspace_similarity(threshold_index), SENSAI_score(threshold_index)] = SENSAI(artifact_threshold_iter, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
-                    end
+            SIGNAL_subspace_similarity = zeros(1, length(AutomaticThresholdSweep));
+            NOISE_subspace_similarity = zeros(1, length(AutomaticThresholdSweep));
+            SENSAI_score = zeros(1, length(AutomaticThresholdSweep));
+            if parallelize
+                parfor threshold_index=1:length(AutomaticThresholdSweep)
+                    artifact_threshold_iter = AutomaticThresholdSweep(threshold_index);
+                    [SIGNAL_subspace_similarity(threshold_index), NOISE_subspace_similarity(threshold_index), SENSAI_score(threshold_index)] = SENSAI(artifact_threshold_iter, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
                 end
-                [~, SENSAI_index] = max(SENSAI_score);
-                NOISE_changepoint_index = findchangepts(diff(smoothdata(NOISE_subspace_similarity, "movmean",6)),Statistic="mean", MaxNumChanges=2);
+            else
+                for threshold_index=1:length(AutomaticThresholdSweep)
+                    artifact_threshold_iter = AutomaticThresholdSweep(threshold_index);
+                    [SIGNAL_subspace_similarity(threshold_index), NOISE_subspace_similarity(threshold_index), SENSAI_score(threshold_index)] = SENSAI(artifact_threshold_iter, refCOV, Eval_sub, Evec_sub, noise_multiplier, COV_sub, evecs_Template_cov, signal_type, SSI_top_PCs);
+                end
+            end
+            [~, SENSAI_index] = max(SENSAI_score);
+            NOISE_changepoint_index = findchangepts(diff(smoothdata(NOISE_subspace_similarity, "movmean",6)),Statistic="mean", MaxNumChanges=2);
             
-                if isempty(NOISE_changepoint_index)
-                    NOISE_changepoint_index = length(AutomaticThresholdSweep);      
-                end
-                if SENSAI_index > NOISE_changepoint_index(1)
-                    optimal_artifact_threshold = AutomaticThresholdSweep(NOISE_changepoint_index(1));
-                else
-                    optimal_artifact_threshold = AutomaticThresholdSweep(SENSAI_index);
-                end
-        end
-        optimal_threshold_per_window(w) = optimal_artifact_threshold;
+            if isempty(NOISE_changepoint_index)
+                NOISE_changepoint_index = length(AutomaticThresholdSweep);      
+            end
+            if SENSAI_index > NOISE_changepoint_index(1)
+                optimal_artifact_threshold = AutomaticThresholdSweep(NOISE_changepoint_index(1));
+            else
+                optimal_artifact_threshold = AutomaticThresholdSweep(SENSAI_index);
+            end
     end
-    
-    if num_windows > 1
-        % Smooth per-window thresholds before interpolation.
-        % The SENSAI optimizer can return different values for adjacent windows
-        % even when data hasn't changed much. A moving average over 3 windows
-        % dampens these spurious jumps while preserving real trends.
-        if num_windows >= 3
-            optimal_threshold_per_window = smoothdata(optimal_threshold_per_window, 'movmean', 3);
-        end
-        
-        % Clamp edges to first/last (smoothed) window values — fully local
-        padded_centers    = [1, window_centers, N_epochs];
-        padded_thresholds = [optimal_threshold_per_window(1), optimal_threshold_per_window, optimal_threshold_per_window(end)];
-        
-        % Ensure unique knot points
-        [unique_centers, unique_idx] = unique(padded_centers);
-        unique_thresholds = padded_thresholds(unique_idx);
-        
-        artifact_threshold_array = interp1(unique_centers, unique_thresholds, 1:N_epochs, 'makima');
-    else
-        artifact_threshold_array = repmat(optimal_threshold_per_window, 1, N_epochs);
-    end
+    artifact_threshold_array = repmat(optimal_artifact_threshold, 1, N_epochs);
     
     % Ensure bounds
     artifact_threshold_array = max(minThreshold, min(maxThreshold, artifact_threshold_array));
@@ -738,16 +708,20 @@ else
     if num_epochs_enova > 0
         original_flat = reshape(original_epoched, [], num_epochs_enova);
         artifacts_flat = reshape(artifacts_epoched, [], num_epochs_enova);
-        var_orig = var(original_flat, 0, 1);
-        var_art = var(artifacts_flat, 0, 1);
+        var_orig = double(var(original_flat, 0, 1));
+        var_art = double(var(artifacts_flat, 0, 1));
         enova_per_epoch = zeros(1, num_epochs_enova);
-        valid = var_orig > 0;
+        valid = var_orig > max(1e-12 * max(var_orig), realmin('double'));
         enova_per_epoch(valid) = var_art(valid) ./ var_orig(valid);
         ENOVA = mean(enova_per_epoch);
     else
         ENOVA = 0;
     end
 end
+
+% Restore input signal units after unit-trace GEVD/SENSAI processing
+cleaned_data = cleaned_data * cast(amp_scale, 'like', cleaned_data);
+artifacts_data = artifacts_data * cast(amp_scale, 'like', artifacts_data);
 end
 
 function padding = local_reflect_pad(eeg_data, samples_to_pad)
@@ -785,100 +759,4 @@ target_chunk_bytes = 256 * 1024 * 1024;
 memory_limited_chunk_size = max(1, floor(target_chunk_bytes / max(estimated_scalars_per_epoch * bytes_per_scalar, 1)));
 
 chunk_size = max(1, min(time_limited_chunk_size, memory_limited_chunk_size));
-end
-
-function m_eff = local_compute_z3_noise_multiplier(Eval_sub, Evec_sub, refCOV_reg, evecs_Template_cov, SSI_top_PCs, minThreshold, epoch_samples)
-% Closed-form zero-parameter Z3_SENSAI_Pure noise multiplier law:
-%   Broadband (minThreshold == -4):
-%     excess_iqr = max(1, iqr_log / (M - 1))
-%     m_eff = clamp(((N_chans / M^2) * PR) / (iqr_log^2 * c_1 * excess_iqr^2),
-%                   [max(1/M^2, (M - 1)/excess_iqr^3), 1.5 * M])
-%   Wavelet bands (minThreshold ~= -4):
-%     iqr_ref = M - clamp((c1_floor - c_1) / (1 - c1_floor), [0, 1])
-%     excess_iqr = 1 + max(0, iqr_log - iqr_ref) / (M - 1)
-%     m_eff = clamp((M * PR) / (iqr_log^2 * max(c_1, c1_floor) * excess_iqr^2),
-%                   [max(1/M^2, M/excess_iqr^3), 1.5 * M])
-% Computed over the upper-half active epochs (peak GEVD eigenvalue >= median)
-% so partial temporal contamination is balanced against clean background epochs.
-
-[N_chans, ~, w_len] = size(Eval_sub);
-M = max(1, SSI_top_PCs);
-if N_chans <= 2 || w_len < 1
-    m_eff = double(M);
-    return;
-end
-if nargin < 7 || isempty(epoch_samples)
-    epoch_samples = (M^3) * N_chans;
-end
-
-all_evals_mat = zeros(N_chans, w_len);
-part_ratios   = zeros(1, w_len);
-top1_cos      = zeros(1, w_len);
-Template_guess = double(evecs_Template_cov);
-refCOV_reg_d   = double(refCOV_reg);
-
-for epo = 1:w_len
-    ev_raw = abs(double(diag(Eval_sub(:, :, epo))));
-    [ev, ord] = sort(ev_raw, 'ascend');
-    all_evals_mat(:, epo) = ev;
-    ev_act = ev(2:end);
-    part_ratios(epo) = (sum(ev_act)^2) / max(sum(ev_act.^2), 1e-300);
-    
-    v_top1 = double(Evec_sub(:, ord(end), epo));
-    p_top1 = refCOV_reg_d * v_top1;
-    top1_cos(epo) = norm(Template_guess' * (p_top1 / max(norm(p_top1), 1e-300)));
-end
-
-peak_ev = all_evals_mat(end, :);
-topq_mask = (peak_ev >= median(peak_ev));
-if ~any(topq_mask)
-    topq_mask = true(1, w_len);
-end
-
-M_d = double(M);
-m_min = M_d / max(M_d - 1.0, 1.0);
-r_sub     = (M_d^3) / max(double(N_chans - 1), 1.0);
-w_ch_dof  = 1.0 ./ (1.0 + exp(-(r_sub - 0.85) / 0.08));
-w_ep_dof  = 1.0 ./ (1.0 + exp((epoch_samples / max(double(N_chans), 1.0) - (M_d + 1.25)) / 0.25));
-w_dof     = w_ch_dof * w_ep_dof; n_dof = max(1, round(w_ch_dof * min(round(M_d)^3, floor(epoch_samples / (M_d + 1.0))) + (1.0 - w_ch_dof) * (round(M_d)^3)));
-k_start = max(2, N_chans - n_dof + 1);
-active_evals = all_evals_mat(k_start:end, topq_mask);
-ev_floor = 1e-6 * median(peak_ev(topq_mask));
-pos_evals = log(active_evals(active_evals > ev_floor));
-if numel(pos_evals) >= 2
-    iqr_log = max(0.5, prctile(pos_evals, 75) - prctile(pos_evals, 25));
-else
-    iqr_log = 1.0;
-end
-
-PR = mean(part_ratios(topq_mask));
-c1 = max(0.15, min(0.95, mean(top1_cos(topq_mask))));
-
-if minThreshold == -4
-    scale_factor = double(N_chans) / (M_d^2);
-    excess_iqr = max(1.0, iqr_log / (M_d - 1.0));
-    m_raw = (scale_factor * PR) / ((iqr_log^2) * c1 * (excess_iqr^2));
-    m_floor = max(m_min, (M_d - 1.0) / (excess_iqr^3));
-    m_eff = max(m_floor, min(1.5 * M_d, m_raw));
-else
-    c1_floor = (M_d - 1.0) / M_d;
-    w_nondip = min(1.0, max(0.0, (c1_floor - c1) / (1.0 - c1_floor)) * ((min(1.0, M_d / max(PR, 1e-12))) ^ w_dof));
-    iqr_ref = M_d - w_nondip;
-    excess_iqr = 1.0 + max(0.0, iqr_log - iqr_ref) / max(M_d - 1.0, 1.0);
-    iso_boost = 1.0 + w_dof * max(0.0, (PR / M_d)^2 - 1.0);
-    m_raw = (M_d * PR * iso_boost) / ((iqr_log^2) * max(c1, c1_floor) * (excess_iqr^2));
-    m_floor = max(m_min, (M_d - w_dof * (M_d - m_min) * w_nondip) / (excess_iqr^3));
-    m_ceil = (1.5 * M_d) * ((M_d / 1.5) ^ w_dof);
-    m_eff = max(m_floor, min(m_ceil, m_raw));
-end
-end
-
-function sc = local_strength_to_sc(S_val)
-if isnan(S_val)
-    sc = 0.5;
-    return;
-end
-log_sc_knots = [-1.0, -log10(3), -log10(2), 0.0, 1.0];
-S_knots      = [10.0,       8.0,       7.0, 6.0, 0.1];
-sc = 10.0 .^ interp1(S_knots, log_sc_knots, double(S_val), 'linear', 'extrap');
 end

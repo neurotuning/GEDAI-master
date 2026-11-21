@@ -1,4 +1,4 @@
-% [Generalized Eigenvalue De-Artifacting Intrument (GEDAI)]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI)]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -11,7 +11,7 @@
 % For any questions, please contact:
 % dr.t.ros@gmail.com
 
-function [cleaned_data, artifacts_data, artifact_threshold_out] = clean_EEG(EEGdata_epoched, srate, epoch_size, artifact_threshold_in, refCOV, Eval, Evec, cosine_weights, signal_type, global_start_epoch_idx, global_total_epochs, ~)
+function [cleaned_data, artifacts_data, artifact_threshold_out] = clean_EEG(EEGdata_epoched, srate, epoch_size, artifact_threshold_in, refCOV, Eval, Evec, cosine_weights, signal_type, global_start_epoch_idx, global_total_epochs, ~, override_log_prctile)
 %   This GEDAI function reconstructs the signal after removing artifactual components
 
 % --- PRE-ALLOCATION ---
@@ -24,6 +24,9 @@ end
 if nargin < 11 || isempty(global_total_epochs)
     global_total_epochs = num_epochs;
 end
+if nargin < 13
+    override_log_prctile = [];
+end
 
 % Pre-allocate the array 
 all_diagonals = zeros(num_chans * num_epochs, 1, 'like', Eval);
@@ -32,11 +35,12 @@ for i = 1:num_epochs
     end_idx = i * num_chans;
     all_diagonals(start_idx:end_idx) = diag(Eval(:,:,i));
 end
-% Use the magnitude (a real value) for all subsequent calculations.
-magnitudes = abs(all_diagonals);
+% Use the magnitude (a real double value) so thresholds avoid single underflow.
+tiny = realmin('double');
+magnitudes = abs(double(all_diagonals));
 max_mag = max(magnitudes);
 if max_mag > 0
-    valid_mags = max(magnitudes, max(1e-12 * max_mag, 1e-30));
+    valid_mags = max(magnitudes, max(1e-12 * max_mag, tiny));
 else
     valid_mags = magnitudes(magnitudes > 0);
 end
@@ -50,7 +54,7 @@ if isscalar(artifact_threshold_in)
     artifact_threshold_in = repmat(artifact_threshold_in, 1, num_epochs);
 end
 
-T1_array = correction_factor * (105 - artifact_threshold_in) / 100;
+T1_array = correction_factor * (105 - double(artifact_threshold_in)) / 100;
 
 %% Defining artifact threshold
 if strcmpi(signal_type, 'eeg')
@@ -59,12 +63,24 @@ elseif strcmpi(signal_type, 'meg')
     percentile_threshold = 99;
 end
 
-% Compute Treshold1 per epoch to match exactly how clean_SENSAI evaluates it:
-% SENSAI uses the GLOBAL percentile of ALL eigenvalues in the window it was
-% optimized on. We replicate that here by computing one percentile over ALL
-% eigenvalues (all channels x all epochs) and scaling per-epoch by T1_array.
-global_log_prctile = prctile(log_Eig_val_all, percentile_threshold);
-Treshold1_array = T1_array * global_log_prctile;
+% Compute Treshold1 per epoch to match SENSAI evaluation. When an interpolated
+% or window-level log percentile curve is supplied (e.g. from chunked sliding-window
+% mode), apply it directly instead of recomputing chunk-local percentiles.
+if ~isempty(override_log_prctile)
+    if isscalar(override_log_prctile)
+        log_prctile_array = repmat(double(override_log_prctile), 1, num_epochs);
+    else
+        log_prctile_array = reshape(double(override_log_prctile), 1, []);
+    end
+    Treshold1_array = T1_array .* log_prctile_array;
+else
+    if isempty(log_Eig_val_all)
+        global_log_prctile = 0;
+    else
+        global_log_prctile = prctile(log_Eig_val_all, percentile_threshold);
+    end
+    Treshold1_array = T1_array * global_log_prctile;
+end
 
 
 %% Compute Regularized Reference Covariance for fast linear system bypass
@@ -101,7 +117,7 @@ if enable_spatial_shield
 end
 
 for i = 1:num_epochs
-    ev_i = abs(diag(Eval(:,:,i)));
+    ev_i = abs(double(diag(Eval(:,:,i))));
     thr_i = exp(Treshold1_array(i) - 100);
     bad_cols = find(ev_i >= thr_i);
     
@@ -111,15 +127,18 @@ for i = 1:num_epochs
         P_bad = refCOV_reg * W_bad;
         
         if enable_spatial_shield
-            active_ev_i = ev_i(ev_i > max(1e-6 * max(ev_i), 1e-30));
+            active_ev_i = ev_i(ev_i > max(1e-6 * max(ev_i), tiny));
             if isempty(active_ev_i)
                 ep_med_ev = median(ev_i(ev_i > 0));
+                if isempty(ep_med_ev) || ~isfinite(ep_med_ev)
+                    ep_med_ev = 0;
+                end
             else
                 ep_med_ev = median(active_ev_i);
             end
             for k = 1:numel(bad_cols)
                 c_idx = bad_cols(k);
-                ev_ep_r = ev_i(c_idx) / max(ep_med_ev, 1e-30);
+                ev_ep_r = ev_i(c_idx) / max(ep_med_ev, tiny);
                 % Within-epoch eigenvalue gate: genuine dipolar cortical rhythms have eigenvalues within
                 % ~10x-24x the epoch's median GEVD eigenvalue (determined by the 5% leadfield regularization
                 % floor), whereas high-contrast artifacts exceed 32x the epoch median.
@@ -127,14 +146,14 @@ for i = 1:num_epochs
                 
                 if g_ep > 0
                     p_raw = P_bad(:, k);
-                    p_unit = p_raw / max(norm(p_raw), 1e-30);
-                    w_unit = W_bad(:, k) / max(norm(W_bad(:, k)), 1e-30);
+                    p_unit = p_raw / max(norm(p_raw), realmin('like', p_raw));
+                    w_unit = W_bad(:, k) / max(norm(W_bad(:, k)), realmin('like', W_bad));
                     
                     % Spatial smoothness (fraction of forward pattern energy in K6 and K9 leadfield harmonics)
                     sm6 = sum((V6' * p_unit).^2);
                     sm9 = sum((V9' * p_unit).^2);
                     pw_cos = abs(p_unit' * w_unit);
-                    ev_r = ev_i(c_idx) / max(thr_i, 1e-30);
+                    ev_r = ev_i(c_idx) / max(thr_i, tiny);
                     
                     % Hinged Dipolarity-Inflated Threshold:
                     s6 = max(0, (sm6 - 0.60) / 0.40);
@@ -148,7 +167,7 @@ for i = 1:num_epochs
                         if sm9 > 0.70 && epoch_samples >= 16
                             loc_p = movmean(tc_bad(k, :).^2, win_len);
                             thr_p = (1.0 + (eff_r - 1.0) * g_ep) * thr_i;
-                            w_t = max(0, 1 - (thr_p ./ max(loc_p, 1e-30)).^2);
+                            w_t = max(0, 1 - (thr_p ./ max(loc_p, realmin('like', loc_p))).^2);
                             tc_bad(k, :) = w_t .* tc_bad(k, :);
                         end
                         if ev_r < (1.0 + 2.0 * g_ep) && sm6 > 0.40

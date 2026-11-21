@@ -2,7 +2,7 @@
 % pop_GEDAI plugin
 % This EEGlab GUI is used to call the GEDAI denoising function, and select parameters
 %
-% [Generalized Eigenvalue De-Artifacting Intrument (GEDAI)]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI)]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %

@@ -1,4 +1,4 @@
-%   GEDAI() - This is the main function used to denoise EEG da12ta using
+%   GEDAI() - This is the main function used to denoise EEG data using
 %   generalized eigenvalue decomposition coupled with an EEG leadfield matrix
 %
 %   GEDAI (Generalized Eigenvalue Deartifacting Instrument)
@@ -99,7 +99,7 @@
 %
 %   com                     - output logging to EEG.history
 
-% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.8]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.9]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -379,13 +379,19 @@ if ENOVA_threshold_per_channel < inf
 
         % Reconstruct true EEGartifacts to perfectly preserve the fundamental invariant: original = clean + artifacts
         EEGartifacts = EEGclean;
+        orig_2d = reshape(double(EEGin.data), size(EEGin.data, 1), []);
         if isfield(EEGclean.etc, 'GEDAI') && isfield(EEGclean.etc.GEDAI, 'samples_to_keep')
-            kept_samples = EEGclean.etc.GEDAI.samples_to_keep;
-            original_data_kept = EEGin.data(:, kept_samples);
+            kept_samples = logical(EEGclean.etc.GEDAI.samples_to_keep(:)');
+            if numel(kept_samples) == size(orig_2d, 2)
+                original_data_kept_2d = orig_2d(:, kept_samples);
+            else
+                original_data_kept_2d = orig_2d;
+            end
         else
-            original_data_kept = EEGin.data;
+            original_data_kept_2d = orig_2d;
         end
-        EEGartifacts.data = original_data_kept - EEGclean.data;
+        original_data_kept = reshape(original_data_kept_2d, size(EEGclean.data));
+        EEGartifacts.data = original_data_kept - double(EEGclean.data);
 
         % Reconstruct artifacts in one common final reference space.
         % Fixed-channel references remain valid after linear interpolation;
@@ -393,6 +399,9 @@ if ENOVA_threshold_per_channel < inf
         if strcmp(signal_type, 'eeg')
             EEGorig_ref = EEGin;
             EEGorig_ref.data = original_data_kept;
+            EEGorig_ref.nbchan = size(original_data_kept, 1);
+            EEGorig_ref.pnts = size(original_data_kept, 2);
+            EEGorig_ref.trials = size(original_data_kept, 3);
             if strcmpi(reference_mode, 'REST')
                 [~, G_full_final] = GEDAI_create_refCOV(ref_matrix_type, EEGin, EEGin, signal_type, reference_mode);
                 EEGclean = GEDAI_apply_data_reference(EEGclean, reference_mode, G_full_final);
@@ -745,7 +754,17 @@ use_cached_subspace = isfield(EEGin, 'etc') && isstruct(EEGin.etc) && isfield(EE
 if (ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) && (strcmpi(char(artifact_threshold_type), 'optimize') || strcmpi(char(artifact_threshold_type), 'bayesopt'))
     GEDAI_compute_band_z3_scales(EEGavRef.data, EEGavRef.srate, refCOV_broadband, 'auto', signal_type, epoch_size_in_cycles, lowcut_frequency, k_channel_multiplier, false);
 end
-bayesopt_results = []; if (ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) && (strcmpi(char(artifact_threshold_type), 'optimize') || strcmpi(char(artifact_threshold_type), 'bayesopt')), [opt_scale, ~, bayesopt_results, selected_opt_type] = GEDAI_bayesopt_strength(EEGin.data, EEGin.srate, EEGin.chanlocs, refCOV, 12, double(~silent_mode), visualize_artifacts, signal_type, epoch_size_in_cycles, lowcut_frequency, parallelize); artifact_threshold_type = selected_opt_type; threshold_label = sprintf('optimize (%.2fx)', opt_scale); end; broadband_artifact_threshold_type = artifact_threshold_type;
+bayesopt_results = [];
+if (ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) && (strcmpi(char(artifact_threshold_type), 'optimize') || strcmpi(char(artifact_threshold_type), 'bayesopt'))
+    bo_ref_arg = refCOV;
+    if strcmpi(reference_mode, 'REST')
+        bo_ref_arg = ref_matrix_type;
+    end
+    [opt_scale, ~, bayesopt_results, selected_opt_type] = GEDAI_bayesopt_strength(EEGin.data, EEGin.srate, EEGin.chanlocs, bo_ref_arg, 12, double(~silent_mode), visualize_artifacts, signal_type, epoch_size_in_cycles, lowcut_frequency, parallelize, reference_mode);
+    artifact_threshold_type = selected_opt_type;
+    threshold_label = sprintf('optimize (%.2fx)', opt_scale);
+end
+broadband_artifact_threshold_type = artifact_threshold_type;
 broadband_minThreshold = -4;
 if strcmpi(signal_type, 'meg')
     broadband_maxThreshold = 8;
@@ -951,8 +970,8 @@ if parallelize
         artifact_threshold_array_per_band(2:end) = temp_thresholds_arrays;
         ENOVA_per_band(2:end) = temp_enova_scores;
         success_parallel = true;
-    catch
-        warning('Parallel processing failed: %s. Switching to double precision non-parallel processing.');
+    catch ME
+        warning('GEDAI:ParallelFailed', 'Parallel processing failed: %s. Switching to double precision non-parallel processing.', ME.message);
     end
 end
 
@@ -1001,8 +1020,8 @@ if ~parallelize || ~success_parallel
             clear wavelet_data_band cleaned_band_data;
         end
         success_serial = true;
-    catch
-        warning('Double Precision Non-Parallel processing failed: %s. Switching to LAST RESORT: Single Precision Non-Parallel Processing.');
+    catch ME
+        warning('GEDAI:SerialDoubleFailed', 'Double Precision Non-Parallel processing failed: %s. Switching to LAST RESORT: Single Precision Non-Parallel Processing.', ME.message);
     end
 
     if ~success_serial
@@ -1082,14 +1101,25 @@ if num_epochs_ch > 0
     var_orig = var(orig_epoched, 0, 2);
     var_noise = var(noise_epoched, 0, 2);
     n_chans = size(orig_data_trunc, 1);
-    var_orig_2d = reshape(var_orig, n_chans, []);
-    var_noise_2d = reshape(var_noise, n_chans, []);
-    enova_ch_epochs = var_noise_2d ./ var_orig_2d;
-    ENOVA_per_channel = mean(enova_ch_epochs, 2);
+    var_orig_2d = double(reshape(var_orig, n_chans, []));
+    var_noise_2d = double(reshape(var_noise, n_chans, []));
+    global_var_max = max(var_orig_2d(:));
+    ENOVA_per_channel = zeros(n_chans, 1);
+    for ch = 1:n_chans
+        ch_var_max = max(var_orig_2d(ch, :));
+        ch_floor = max([1e-12 * ch_var_max, 1e-14 * global_var_max, realmin('double')]);
+        valid_ep = var_orig_2d(ch, :) > ch_floor;
+        if any(valid_ep)
+            ENOVA_per_channel(ch) = mean(var_noise_2d(ch, valid_ep) ./ var_orig_2d(ch, valid_ep));
+        end
+    end
 else
-    var_artifacts_per_channel = var(EEGartifacts.data, 0, 2);
-    var_original_per_channel = var(EEGavRef.data(:, 1:size(EEGclean.data, 2)), 0, 2);
-    ENOVA_per_channel = var_artifacts_per_channel ./ var_original_per_channel;
+    var_artifacts_per_channel = double(var(EEGartifacts.data, 0, 2));
+    var_original_per_channel = double(var(EEGavRef.data(:, 1:size(EEGclean.data, 2)), 0, 2));
+    ENOVA_per_channel = zeros(size(var_original_per_channel));
+    ch_floor = max(1e-14 * max(var_original_per_channel), realmin('double'));
+    valid_ch = var_original_per_channel > ch_floor;
+    ENOVA_per_channel(valid_ch) = var_artifacts_per_channel(valid_ch) ./ var_original_per_channel(valid_ch);
 end
 
 epochs_to_remove = find(ENOVA_per_epoch > ENOVA_threshold_per_epoch);
@@ -1718,7 +1748,7 @@ idx = GEDAI_match_template_labels(EEGin.chanlocs, tmpl);
 % 2. Otherwise, if valid spatial coordinates exist for all channels, use dipole kernel projection.
 % 3. If neither standard labels nor spatial coordinates are available, throw an error.
 force_projection = (ischar(ref_matrix_type) || isstring(ref_matrix_type)) && ...
-    ismember(lower(strtrim(char(ref_matrix_type))), {'projection', 'projected'});
+    ismember(lower(strtrim(char(ref_matrix_type))), {'projection', 'projected', 'interpolated'});
 
 if all(idx > 0) && ~force_projection
     leadfield_method = 'precomputed';
@@ -1777,16 +1807,49 @@ n = length(chanlocs);
 idx = zeros(1, n);
 if ~isfield(chanlocs, 'labels'), return; end
 labels = {chanlocs.labels};
+tmpl_lower = lower(strtrim(tmpl));
+used_tmpl = false(1, length(tmpl_lower));
+
+% Pass 1: Exact case-insensitive trimmed matches
 for i = 1:length(labels)
-    [found, j] = ismember(lower(labels{i}), lower(tmpl));
+    lbl = lower(strtrim(char(labels{i})));
+    [found, j] = ismember(lbl, tmpl_lower);
     if found
         idx(i) = j;
-    else
-        for j = 1:length(tmpl)
-            if contains(lower(labels{i}), lower(tmpl{j}))
-                idx(i) = j;
-                break;
-            end
+        used_tmpl(j) = true;
+    end
+end
+
+% Pass 2: Whole-token matching for BIDS/EDF prefixed/referenced labels
+% (e.g., 'EEG Fp1-REF', 'EEG Cz-LE', 'C3-M2') without substring collisions
+% (e.g., 'C10' != 'C1', 'AFp1' != 'Fp1', 'EOG_Fp1' != 'Fp1').
+aux_tokens = {'eog','veog','heog','ecg','ekg','emg','misc','stim','status','trigger','aux','resp','gsr','ppg','acc','gyro'};
+ref_tokens = {'ref','avg','ar','le','m1','m2','a1','a2','cz'};
+for i = 1:length(labels)
+    if idx(i) > 0, continue; end
+    lbl = lower(strtrim(char(labels{i})));
+    tokens = regexp(lbl, '[a-z0-9]+', 'match');
+    if isempty(tokens), continue; end
+    if any(ismember(tokens, aux_tokens))
+        continue;
+    end
+    if numel(tokens) >= 2 && strcmp(tokens{1}, 'eeg')
+        tokens = tokens(2:end);
+    end
+    if numel(tokens) >= 2 && ismember(tokens{end}, ref_tokens)
+        tokens = tokens(1:end-1);
+    end
+    if isempty(tokens), continue; end
+    candidate = strjoin(tokens, '');
+    [found, j] = ismember(candidate, tmpl_lower);
+    if found && ~used_tmpl(j)
+        idx(i) = j;
+        used_tmpl(j) = true;
+    elseif numel(tokens) == 1
+        [found, j] = ismember(tokens{1}, tmpl_lower);
+        if found && ~used_tmpl(j)
+            idx(i) = j;
+            used_tmpl(j) = true;
         end
     end
 end
@@ -2115,9 +2178,25 @@ end
 if ~(ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) || (~strncmp(char(artifact_threshold_type), 'auto:', 5) && ~strcmpi(char(artifact_threshold_type), 'auto'))
     return;
 end
+
+raw_scale = sqrt(sum(var(double(raw_data), 0, 2)));
+if ~isfinite(raw_scale) || raw_scale <= 0
+    return;
+end
+raw_norm = double(raw_data) / raw_scale;
+
+refCOV_d = double(real(refCOV));
+refCOV_d = (refCOV_d + refCOV_d') / 2;
+ref_tr = trace(refCOV_d);
+if isfinite(ref_tr) && ref_tr > 0
+    refCOV_d = refCOV_d / ref_tr;
+end
+
 persistent cached_sig cached_m_eff cached_w_rank cached_w_macro cached_meff_eeg cached_dip_frac
-sig_vec = [double(N_ch), double(N_pnts), double(srate), double(num_proc), double(epoch_size_in_cycles), ...
-           double(raw_data(1, 1)), double(raw_data(end, end)), double(sum(raw_data(1, :)))];
+sig_vec = [double(N_ch), double(N_pnts), double(srate), double(num_proc), ...
+           double(epoch_size_in_cycles), double(lowcut_frequency), double(k_channel_multiplier), ...
+           raw_norm(1, 1), raw_norm(end, end), sum(raw_norm(1, :)), ...
+           refCOV_d(1, 1), refCOV_d(end, end)];
 
 if ~isempty(cached_sig) && isequal(size(cached_sig), size(sig_vec)) && max(abs(cached_sig - sig_vec)) <= 1e-9 && numel(cached_m_eff) == num_proc
     m_eff_vec = cached_m_eff(1:min(num_proc, numel(cached_m_eff)));
@@ -2129,6 +2208,7 @@ if ~isempty(cached_sig) && isequal(size(cached_sig), size(sig_vec)) && max(abs(c
     m_eff_eeg = cached_meff_eeg;
     dip_frac  = cached_dip_frac;
 else
+    tiny      = realmin('double');
     act_level = num_wav_bands - 1;
     min_ep_s  = min(ceil(k_channel_multiplier * N_ch), N_pnts);
     ep_sizes  = min(max(epoch_size_in_cycles ./ low_freqs(1:num_proc), min_ep_s / srate), N_pnts / srate);
@@ -2142,8 +2222,6 @@ else
     m_min = M_d / max(M_d - 1.0, 1.0);
     c1_fl = (M_d - 1.0) / M_d;
 
-    refCOV_d = double(real(refCOV));
-    refCOV_d = (refCOV_d + refCOV_d') / 2;
     reg_val  = trace(refCOV_d) / N_ch;
     refCOV_reg = 0.95 * refCOV_d + 0.05 * reg_val * eye(N_ch);
     refCOV_reg = (refCOV_reg + refCOV_reg') / 2;
@@ -2152,7 +2230,7 @@ else
     evecs_T    = Vs(:, sidx(1:round(M_d)));
     evecs_lead = Vs(:, sidx(1:min(round(M_d)^2, max(1, N_ch - 1))));
 
-    C_glob = cov(double(raw_data)');
+    C_glob = cov(raw_norm');
     C_glob = (C_glob + C_glob') / 2;
     [Vg, Dg] = eig(C_glob);
     [ev_g, ord_g] = sort(abs(diag(Dg)), 'descend');
@@ -2160,17 +2238,17 @@ else
     idx_mid      = max(2, round(0.20 * N_ch)):max(3, round(0.35 * N_ch));
     idx_tail80   = max(2, round(0.80 * N_ch)):max(2, N_ch - 1);
     idx_tail85   = max(2, round(0.85 * N_ch)):max(2, N_ch - 1);
-    log_tail     = log10(max(median(ev_g(idx_tail80)) / max(median(ev_g(1:round(M_d))), 1e-300), 1e-300));
-    log_mid_tail = log10(max(median(ev_g(idx_tail85)) / max(median(ev_g(idx_mid)), 1e-300), 1e-300));
-    head_mid     = log10(max(median(ev_g(1:min(2, N_ch))) / max(median(ev_g(idx_mid)), 1e-300), 1e-300));
-    dip_frac     = trace(evecs_lead' * C_glob * evecs_lead) / max(trace(C_glob), 1e-300);
+    log_tail     = log10(max(median(ev_g(idx_tail80)) / max(median(ev_g(1:round(M_d))), tiny), tiny));
+    log_mid_tail = log10(max(median(ev_g(idx_tail85)) / max(median(ev_g(idx_mid)), tiny), tiny));
+    head_mid     = log10(max(median(ev_g(1:min(2, N_ch))) / max(median(ev_g(idx_mid)), tiny), tiny));
+    dip_frac     = trace(evecs_lead' * C_glob * evecs_lead) / max(trace(C_glob), tiny);
     idx_vmid     = min(N_ch, 3):max(min(N_ch, 3), min(N_ch - 1, round(0.40 * N_ch)));
     V_mid        = Vg(:, idx_vmid);
     C_mid        = V_mid * diag(ev_g(idx_vmid)) * V_mid';
-    dip_mid      = trace(evecs_lead' * C_mid * evecs_lead) / max(trace(C_mid), 1e-300);
+    dip_mid      = trace(evecs_lead' * C_mid * evecs_lead) / max(trace(C_mid), tiny);
     dip_eff      = 0.5 * (dip_frac + dip_mid);
 
-    raw_T     = double(raw_data)';
+    raw_T     = raw_norm';
     m_eff_vec = repmat(M_d, 1, num_proc);
     PRm_vec   = repmat(M_d, 1, num_proc);
     c1m_vec   = repmat(c1_fl, 1, num_proc);
@@ -2181,9 +2259,8 @@ else
         N_ep = floor(size(wb_raw, 2) / ep_s);
         if N_ep < 1, continue; end
         wb_ep = reshape(wb_raw(:, 1:N_ep*ep_s), N_ch, ep_s, N_ep);
-        all_ev = zeros(N_ch, N_ep);
-        pr     = zeros(1, N_ep);
-        c1v    = zeros(1, N_ep);
+        Eval_sub = zeros(N_ch, N_ch, N_ep);
+        Evec_sub = zeros(N_ch, N_ch, N_ep);
         for e = 1:N_ep
             C_ep = cov(wb_ep(:, :, e)');
             C_ep = (C_ep + C_ep') / 2;
@@ -2191,46 +2268,10 @@ else
             if c_tr > 0
                 C_ep = (1 - 1e-9) * C_ep + (1e-9 * c_tr) * refCOV_reg;
             end
-            [Ec, Ev] = eig(C_ep, refCOV_reg, 'chol');
-            ev_r = abs(double(diag(Ev)));
-            [ev_s, ord] = sort(ev_r, 'ascend');
-            all_ev(:, e) = ev_s;
-            ev_a = ev_s(2:end);
-            pr(e) = (sum(ev_a)^2) / max(sum(ev_a.^2), 1e-300);
-            vt = double(Ec(:, ord(end)));
-            pt = refCOV_reg * vt;
-            c1v(e) = norm(evecs_T' * (pt / max(norm(pt), 1e-300)));
+            [Evec_sub(:, :, e), Eval_sub(:, :, e)] = eig(C_ep, refCOV_reg, 'chol');
         end
-        pk = all_ev(end, :);
-        burst_vec(f) = prctile(pk, 90) / max(median(pk), 1e-300);
-        tmask = (pk >= median(pk));
-        if ~any(tmask), tmask = true(1, N_ep); end
-        r_sub     = (M_d^3) / max(double(N_ch - 1), 1.0);
-        w_ch_dof  = 1.0 ./ (1.0 + exp(-(r_sub - 0.85) / 0.08));
-        w_ep_dof  = 1.0 ./ (1.0 + exp((ep_s / max(double(N_ch), 1.0) - (M_d + 1.25)) / 0.25));
-        w_dof     = w_ch_dof * w_ep_dof;
-        n_dof     = max(1, round(w_ch_dof * min(round(M_d)^3, floor(ep_s / (M_d + 1.0))) + (1.0 - w_ch_dof) * (round(M_d)^3)));
-        k_start = max(2, N_ch - n_dof + 1);
-        act = all_ev(k_start:end, tmask);
-        ev_fl = 1e-6 * median(pk(tmask));
-        pos = log(act(act > ev_fl));
-        if numel(pos) >= 2
-            iqr_l = max(0.5, prctile(pos, 75) - prctile(pos, 25));
-        else
-            iqr_l = 1.0;
-        end
-        PRm = mean(pr(tmask));
-        c1m = max(0.15, min(0.95, mean(c1v(tmask))));
-        PRm_vec(f) = PRm;
-        c1m_vec(f) = c1m;
-        w_nd      = min(1.0, max(0.0, (c1_fl - c1m) / (1.0 - c1_fl)) * ((min(1.0, M_d / max(PRm, 1e-12))) ^ w_dof));
-        iqr_ref   = M_d - w_nd;
-        ex_iqr    = 1.0 + max(0.0, iqr_l - iqr_ref) / max(M_d - 1.0, 1.0);
-        iso_boost = 1.0 + w_dof * max(0.0, (PRm / M_d)^2 - 1.0);
-        m_raw     = (M_d * PRm * iso_boost) / ((iqr_l^2) * max(c1m, c1_fl) * (ex_iqr^2));
-        m_floor   = max(m_min, (M_d - w_dof * (M_d - m_min) * w_nd) / (ex_iqr^3));
-        m_ceil    = (1.5 * M_d) * ((M_d / 1.5) ^ w_dof);
-        m_eff_vec(f) = max(m_floor, min(m_ceil, m_raw));
+        [m_eff_vec(f), c1m_vec(f), PRm_vec(f), burst_vec(f)] = GEDAI_compute_z3_noise_multiplier( ...
+            Eval_sub, Evec_sub, refCOV_reg, evecs_T, round(M_d), 0, ep_s);
     end
     f_c_vec    = sqrt(low_freqs(1:num_proc) .* up_freqs(1:num_proc));
     w_eeg_vec  = exp(-0.5 * (log2(f_c_vec / 10.0) / 1.50).^2);
@@ -2331,16 +2372,4 @@ for f = 1:num_proc
         band_threshold_types{f} = sprintf('auto:%.6f', GEDAI_sc_to_strength(sc_band_0));
     end
 end
-end
-
-function S_val = GEDAI_sc_to_strength(sc)
-log_sc_knots = [-1.0, -log10(3), -log10(2), 0.0, 1.0];
-S_knots      = [10.0,       8.0,       7.0, 6.0, 0.1];
-S_val = interp1(log_sc_knots, S_knots, log10(max(double(sc), 1e-12)), 'linear', 'extrap');
-end
-
-function sc = GEDAI_strength_to_sc(S_val)
-log_sc_knots = [-1.0, -log10(3), -log10(2), 0.0, 1.0];
-S_knots      = [10.0,       8.0,       7.0, 6.0, 0.1];
-sc = 10.0 .^ interp1(S_knots, log_sc_knots, double(S_val), 'linear', 'extrap');
 end

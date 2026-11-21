@@ -1,4 +1,4 @@
-% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.8]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.9]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -9,7 +9,7 @@
 %             Switzerland
 
 function vers = eegplugin_GEDAI(fig, try_strings, catch_strings)
-    vers = 'GEDAI v1.8';
+    vers = 'GEDAI v1.9';
 
     g = fileparts(which('eegplugin_GEDAI'));
     addpath(g);

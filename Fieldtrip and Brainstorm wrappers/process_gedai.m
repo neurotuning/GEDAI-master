@@ -4,7 +4,7 @@ function varargout = process_gedai( varargin )
 % USAGE:                sProcess = process_gedai('GetDescription')
 %                       OutputFiles = process_gedai('Run', sProcess, sInputs)
 
-% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.8]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI) v 1.9]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -533,14 +533,15 @@ function mask = get_samples_to_keep_mask(EEG, target_length)
 end
 
 function [EEGclean, EEGartifacts] = align_gedai_outputs_to_mask(EEGclean, EEGartifacts, target_mask, source_mask, sensor_label)
+    sensor_id = regexprep(sensor_label, '[^A-Za-z0-9_]', '');
     if length(source_mask) ~= length(target_mask)
-        error('GEDAI:%sMaskMismatch', sensor_label, 'Sample masks must have the same length for recombination.');
+        error(['GEDAI:' sensor_id 'MaskMismatch'], 'Sample masks must have the same length for recombination.');
     end
 
     selection_mask = target_mask(source_mask);
     expected_columns = sum(source_mask);
     if size(EEGclean.data, 2) ~= expected_columns || size(EEGartifacts.data, 2) ~= expected_columns
-        error('GEDAI:%sOutputMismatch', sensor_label, 'GEDAI output length does not match its rejection mask for %s sensors.', sensor_label);
+        error(['GEDAI:' sensor_id 'OutputMismatch'], 'GEDAI output length does not match its rejection mask for %s sensors.', sensor_label);
     end
 
     EEGclean.data = EEGclean.data(:, selection_mask);

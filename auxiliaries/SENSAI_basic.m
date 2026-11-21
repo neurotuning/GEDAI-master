@@ -1,4 +1,4 @@
-% [Generalized Eigenvalue De-Artifacting Intrument (GEDAI)]
+% [Generalized Eigenvalue De-Artifacting Instrument (GEDAI)]
 % PolyForm Noncommercial License 1.0.0
 % https://polyformproject.org/licenses/noncommercial/1.0.0
 %
@@ -18,8 +18,12 @@ function [SENSAI_score, SIGNAL_subspace_similarity, NOISE_subspace_similarity, m
 if ndims(refCOV) == 3
     refCOV = mean(refCOV, 3);
 end
-refCOV = real(refCOV);
+refCOV = real(double(refCOV));
 refCOV = (refCOV + refCOV') / 2;
+ref_tr = trace(refCOV);
+if isfinite(ref_tr) && ref_tr > 0
+    refCOV = refCOV / ref_tr;
+end
 regularization_lambda = 0.05;
 reg_val = trace(refCOV) / length(refCOV);
 refCOV_reg = (1-regularization_lambda)*refCOV + regularization_lambda*reg_val*eye(length(refCOV), 'like', refCOV);
@@ -67,40 +71,66 @@ noise_data = noise_data(:, 1:new_length);
 signal_EEG_epoched = reshape(signal_data, num_chans, epoch_samples, []);
 noise_EEG_epoched = reshape(noise_data, num_chans, epoch_samples, []);
 num_epochs = size(signal_EEG_epoched, 3);
+if num_epochs < 1
+    SIGNAL_subspace_similarity = 0;
+    NOISE_subspace_similarity = 0;
+    mean_ENOVA = 0;
+    ENOVA_per_epoch = [];
+    SENSAI_score = 0;
+    return;
+end
 SIGNAL_subspace_similarity_distribution = zeros(1, num_epochs);
 NOISE_subspace_similarity_distribution = zeros(1, num_epochs);
 ENOVA_per_epoch = zeros(1, num_epochs);
+global_ep_var = var(double(signal_data(:) + noise_data(:)));
+ep_var_floor = max(1e-12 * global_ep_var, realmin('double'));
 
 for epoch = 1:num_epochs
     % SIGNAL SUBSPACE: top eigenvectors of signal covariance
-    cov_signal_EEG = cov(signal_EEG_epoched(:,:,epoch)');
+    cov_signal_EEG = cov(double(signal_EEG_epoched(:,:,epoch))');
     cov_signal_EEG = (cov_signal_EEG + cov_signal_EEG') / 2;
-    [Vsig, Dsig] = eig(cov_signal_EEG);
-    [~, idxSig] = sort(diag(Dsig), 'descend');
-    basis_sig = Vsig(:, idxSig(1:SSI_top_PCs));
-    cos_theta_sig = subspace_angles(basis_sig, basis_ref);
-    % SSI = product of cosine similarities (= 1 when perfectly aligned)
-    SIGNAL_subspace_similarity_distribution(epoch) = prod(cos_theta_sig);
+    if trace(cov_signal_EEG) > 0
+        [Vsig, Dsig] = eig(cov_signal_EEG);
+        [ev_sig, idxSig] = sort(real(diag(Dsig)), 'descend');
+        k_sig = sum(ev_sig > 1e-12 * max(ev_sig(1), 0));
+        if k_sig >= SSI_top_PCs
+            basis_sig = Vsig(:, idxSig(1:SSI_top_PCs));
+            cos_theta_sig = subspace_angles(basis_sig, basis_ref);
+            % SSI = product of cosine similarities (= 1 when perfectly aligned)
+            SIGNAL_subspace_similarity_distribution(epoch) = prod(cos_theta_sig);
+        end
+    end
 
     % NOISE SUBSPACE
-    cov_noise = cov(noise_EEG_epoched(:,:,epoch)');
+    cov_noise = cov(double(noise_EEG_epoched(:,:,epoch))');
     cov_noise = (cov_noise + cov_noise') / 2;
-    [Vnoise, Dnoise] = eig(cov_noise);
-    [~, idxNoise] = sort(diag(Dnoise), 'descend');
-    basis_noise = Vnoise(:, idxNoise(1:SSI_top_PCs));
-    if strcmpi(signal_type, 'meg')
-        s_noise = svd(basis_noise' * basis_ref);
-        NOISE_subspace_similarity_distribution(epoch) = sum(s_noise.^6);
-    else
-        cos_theta_noise = subspace_angles(basis_noise, basis_ref);
-        NOISE_subspace_similarity_distribution(epoch) = prod(cos_theta_noise);
+    if trace(cov_noise) > 0
+        [Vnoise, Dnoise] = eig(cov_noise);
+        [ev_noise, idxNoise] = sort(real(diag(Dnoise)), 'descend');
+        k_noise = sum(ev_noise > 1e-12 * max(ev_noise(1), 0));
+        if k_noise > 0
+            if strcmpi(signal_type, 'meg')
+                k_use = min(SSI_top_PCs, k_noise);
+                basis_noise = Vnoise(:, idxNoise(1:k_use));
+                s_noise = svd(basis_noise' * basis_ref);
+                NOISE_subspace_similarity_distribution(epoch) = sum(s_noise.^6);
+            elseif k_noise >= SSI_top_PCs
+                basis_noise = Vnoise(:, idxNoise(1:SSI_top_PCs));
+                cos_theta_noise = subspace_angles(basis_noise, basis_ref);
+                NOISE_subspace_similarity_distribution(epoch) = prod(cos_theta_noise);
+            end
+        end
     end
 
     % Explained Noise Variance (ENOVA)
     original_epoch = signal_EEG_epoched(:,:,epoch) + noise_EEG_epoched(:,:,epoch);
-    var_original = var(original_epoch(:));
-    var_noise = var(reshape(noise_EEG_epoched(:,:,epoch), [], 1));
-    ENOVA_per_epoch(epoch) = var_noise / var_original;
+    var_original = double(var(original_epoch(:)));
+    var_noise = double(var(reshape(noise_EEG_epoched(:,:,epoch), [], 1)));
+    if var_original > ep_var_floor
+        ENOVA_per_epoch(epoch) = var_noise / var_original;
+    else
+        ENOVA_per_epoch(epoch) = 0;
+    end
 end
 
 mean_ENOVA = mean(ENOVA_per_epoch);

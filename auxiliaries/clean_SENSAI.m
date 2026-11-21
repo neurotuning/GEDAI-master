@@ -41,9 +41,15 @@ base_diag = (1 : (num_chans + 1) : num_chans^2)';
 all_indices = base_diag + (0 : num_epochs-1) * num_chans^2;
 all_diagonals = Eval(all_indices(:));
 % Use the magnitude (a real value) for all subsequent calculations.
-magnitudes = abs(all_diagonals);
+magnitudes = abs(double(all_diagonals));
 all_evals_mat = reshape(magnitudes, num_chans, num_epochs);
-log_Eig_val_all = log(magnitudes(magnitudes > 0)) + 100;
+max_mag = max(magnitudes);
+if max_mag > 0
+    valid_mags = max(magnitudes, max(1e-12 * max_mag, realmin('double')));
+else
+    valid_mags = magnitudes(magnitudes > 0);
+end
+log_Eig_val_all = log(valid_mags) + 100;
 
 
     %% Artifacting multiplication factor T1

@@ -6,21 +6,22 @@ function [data_clean, data_artifacts, SENSAI_score, SENSAI_score_per_band, artif
 %   data_clean = ft_denoise_gedai(cfg, data)
 %
 % Required inputs:
-%   cfg.dataset               (char)    - Path to the original dataset file
 %   data                      (struct)  - FieldTrip data structure (ft_read_data output)
 %
 % Optional cfg fields:
+%   cfg.dataset               (char)    - Path to the original dataset file (optional for in-memory structs)
 %   cfg.artifact_threshold_type  (char)    - 'auto-', 'auto', 'auto+', or 'optimize' ('bayesopt'). [Default: 'auto']
 %                                 Or integer determining deartifacting strength with range [0 10]. Stronger threshold type ("auto+") might remove more noise at the
 %                                 expense of signal, while milder threshold. ("auto-") might retain more signal at the expense of noise.
 %                         
 %   cfg.epoch_size               (double)  - Epoch size in wave CYCLES. [Default: 12]
 %   cfg.lowcut_frequency         (double)  - Low-cut frequency in Hz. [Default: 0.1]
-%   cfg.ref_matrix_type          (char or matrix) - Leadfield reference. [Default: 'precomputed']
+%   cfg.ref_matrix_type          (char or matrix) - Leadfield reference. [Default: 'auto']
 %                                   Matrix used as a reference for deartifacting.
-%                                  The default "precomputed" uses a BEM leadfield for
+%                                  "auto" (or "precomputed") uses a BEM leadfield for
 %                                  standard electrode locations precomputed through 
-%                                  OPENMEEG (343 electrodes) based on 10-5 system. 
+%                                  OPENMEEG (343 electrodes) based on 10-5 system, or
+%                                  projects it to non-standard locations when coordinates exist. 
 %                                 "interpolated" uses the precomputed leadfield and 
 %                                 interpolates it to non-standard electrode locations.
 %                                 Altenatively, you can input a "custom" covariance matrix
@@ -60,7 +61,7 @@ end
 def.artifact_threshold_type = 'auto';
 def.epoch_size              = 12;       % wave cycles (= epoch_size_in_cycles in GEDAI)
 def.lowcut_frequency        = 0.1;
-def.ref_matrix_type         = 'precomputed';
+def.ref_matrix_type         = 'auto';
 def.parallel                = true;
 def.visualize_artifacts     = false;
 def.visualize_manifold      = false;
@@ -84,9 +85,6 @@ for fi = reqFields
     if ~isfield(data, fi{1})
         error('Input "data" lacks required FieldTrip field: %s', fi{1});
     end
-end
-if ~isfield(cfg, 'dataset')
-    error('cfg.dataset is required (path to the original data file).');
 end
 if ~iscell(data.trial) || ~iscell(data.time)
     error('FieldTrip data.trial and data.time must be cell arrays.');
@@ -291,13 +289,14 @@ function mask = get_samples_to_keep_mask(EEG, target_length)
 end
 
 function [clean_data, artifact_data] = align_outputs_to_mask(clean_data_in, artifact_data_in, target_mask, source_mask, sensor_label)
+    sensor_id = regexprep(sensor_label, '[^A-Za-z0-9_]', '');
     if length(target_mask) ~= length(source_mask)
-        error('ft_denoise_gedai:%sMaskMismatch', sensor_label, 'Target and source masks must have the same length.');
+        error(['ft_denoise_gedai:' sensor_id 'MaskMismatch'], 'Target and source masks must have the same length.');
     end
 
     expected_columns = sum(source_mask);
     if size(clean_data_in, 2) ~= expected_columns || size(artifact_data_in, 2) ~= expected_columns
-        error('ft_denoise_gedai:%sOutputMismatch', sensor_label, 'GEDAI output length does not match its keep-mask for %s data.', sensor_label);
+        error(['ft_denoise_gedai:' sensor_id 'OutputMismatch'], 'GEDAI output length does not match its keep-mask for %s data.', sensor_label);
     end
 
     selection_mask = target_mask(source_mask);
@@ -393,7 +392,12 @@ function EEGin = buildEEGin(trial_data, trial_time, labels, cfg, data)
     EEGin.ref      = 'average';
     EEGin.chaninfo = struct();
     EEGin.comments = 'Created by ft_denoise_gedai wrapper';
-    [EEGin.filepath, EEGin.filename, ~] = fileparts(cfg.dataset);
+    if isfield(cfg, 'dataset') && ~isempty(cfg.dataset)
+        [EEGin.filepath, EEGin.filename, ~] = fileparts(cfg.dataset);
+    else
+        EEGin.filepath = '';
+        EEGin.filename = '';
+    end
 end
 
 % ---------- detectSignalType: infer 'eeg' or 'meg' from data struct ----------
