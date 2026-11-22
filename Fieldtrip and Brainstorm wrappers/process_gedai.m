@@ -48,6 +48,16 @@ function sProcess = GetDescription() %#ok<DEFNU>
     sProcess.options.epoch_size_in_cycles.Comment = 'Epoch size in wave cycles (e.g., 12)';
     sProcess.options.epoch_size_in_cycles.Type    = 'value';
     sProcess.options.epoch_size_in_cycles.Value   = {12, 'cycles', 0};
+    sProcess.options.optimize_epoch_size.Comment  = 'Optimize epoch size (BayesOpt)';
+    sProcess.options.optimize_epoch_size.Type     = 'checkbox';
+    sProcess.options.optimize_epoch_size.Value    = 0;
+    % === Sliding window
+    sProcess.options.smoothing_window_seconds.Comment = 'Sliding window (Inf = global)';
+    sProcess.options.smoothing_window_seconds.Type    = 'value';
+    sProcess.options.smoothing_window_seconds.Value   = {Inf, 's', 1};
+    sProcess.options.optimize_sliding_window.Comment  = 'Optimize sliding window (BayesOpt)';
+    sProcess.options.optimize_sliding_window.Type     = 'checkbox';
+    sProcess.options.optimize_sliding_window.Value    = 0;
     % === Low-cut frequency
     sProcess.options.lowcut_frequency.Comment = 'Low-cut frequency';
     sProcess.options.lowcut_frequency.Type    = 'value';
@@ -101,9 +111,20 @@ end
 
 
 %% ===== GET OPTIONS =====
-function [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, save_artifacts] = GetOptions(sProcess)
+function [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, save_artifacts, smoothing_window_seconds] = GetOptions(sProcess)
     artifact_threshold_type = sProcess.options.artifact_threshold_type.Value;
-    epoch_size_in_cycles    = sProcess.options.epoch_size_in_cycles.Value{1};
+    if isfield(sProcess.options, 'optimize_epoch_size') && logical(sProcess.options.optimize_epoch_size.Value)
+        epoch_size_in_cycles = 'optimize';
+    else
+        epoch_size_in_cycles = sProcess.options.epoch_size_in_cycles.Value{1};
+    end
+    if isfield(sProcess.options, 'optimize_sliding_window') && logical(sProcess.options.optimize_sliding_window.Value)
+        smoothing_window_seconds = 'optimize';
+    elseif isfield(sProcess.options, 'smoothing_window_seconds') && ~isempty(sProcess.options.smoothing_window_seconds.Value)
+        smoothing_window_seconds = sProcess.options.smoothing_window_seconds.Value{1};
+    else
+        smoothing_window_seconds = Inf;
+    end
     lowcut_frequency        = sProcess.options.lowcut_frequency.Value{1};
     switch sProcess.options.ref_matrix_type.Value
         case 'fs_precomputed',  ref_matrix_type = 'Freesurfer (precomputed)';
@@ -132,8 +153,20 @@ end
 
 %% ===== FORMAT COMMENT =====
 function Comment = FormatComment(sProcess) %#ok<DEFNU>
-    [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, ~, ~, enova_threshold, enova_threshold_per_channel, ~] = GetOptions(sProcess);
-    Comment = ['GEDAI: ' artifact_threshold_type ', ' num2str(epoch_size_in_cycles) ' cycles, ' num2str(lowcut_frequency) ' Hz, ' ref_matrix_type];
+    [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, ~, ~, enova_threshold, enova_threshold_per_channel, ~, smoothing_window_seconds] = GetOptions(sProcess);
+    if ischar(epoch_size_in_cycles) || isstring(epoch_size_in_cycles)
+        ep_str = char(epoch_size_in_cycles);
+    else
+        ep_str = [num2str(epoch_size_in_cycles) ' cycles'];
+    end
+    if ischar(smoothing_window_seconds) || isstring(smoothing_window_seconds)
+        win_str = ['win=' char(smoothing_window_seconds)];
+    elseif isinf(smoothing_window_seconds)
+        win_str = 'win=Inf';
+    else
+        win_str = ['win=' num2str(smoothing_window_seconds) 's'];
+    end
+    Comment = ['GEDAI: ' artifact_threshold_type ', ' ep_str ', ' win_str ', ' num2str(lowcut_frequency) ' Hz, ' ref_matrix_type];
     if ~isempty(enova_threshold)
         Comment = [Comment, ', ENOVA=' num2str(enova_threshold)];
     end
@@ -158,7 +191,7 @@ function OutputFiles = Run(sProcess, sInputs) %#ok<DEFNU>
     end
 
     % Get options
-    [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, save_artifacts] = GetOptions(sProcess);
+    [artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, save_artifacts, smoothing_window_seconds] = GetOptions(sProcess);
 
     % Iterate over inputs
     for iInput = 1:length(sInputs)
@@ -299,7 +332,7 @@ function OutputFiles = Run(sProcess, sInputs) %#ok<DEFNU>
                 else
                     ref_matrix_param_MAG = 'interpolated';
                 end
-                [EEGclean_MAG, EEGartifacts_MAG] = GEDAI(EEG_MAG, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param_MAG, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type);
+                [EEGclean_MAG, EEGartifacts_MAG] = GEDAI(EEG_MAG, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param_MAG, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type, smoothing_window_seconds);
 
                 % --- GRAD ---
                 ChannelMatGRAD = ChannelMatFiltered;
@@ -316,7 +349,7 @@ function OutputFiles = Run(sProcess, sInputs) %#ok<DEFNU>
                 else
                     ref_matrix_param_GRAD = 'interpolated';
                 end
-                [EEGclean_GRAD, EEGartifacts_GRAD] = GEDAI(EEG_GRAD, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param_GRAD, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type);
+                [EEGclean_GRAD, EEGartifacts_GRAD] = GEDAI(EEG_GRAD, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param_GRAD, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type, smoothing_window_seconds);
 
                 target_length = size(sInputFiltered.A, 2);
                 mask_MAG = get_samples_to_keep_mask(EEGclean_MAG, target_length);
@@ -366,7 +399,7 @@ function OutputFiles = Run(sProcess, sInputs) %#ok<DEFNU>
                 else
                     ref_matrix_param = 'interpolated';
                 end
-                [EEGclean, EEGartifacts] = GEDAI(EEG, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type);
+                [EEGclean, EEGartifacts] = GEDAI(EEG, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_param, parallel, visualize_artifacts, enova_threshold, enova_threshold_per_channel, signal_type, smoothing_window_seconds);
             end
 
             % =========================================================

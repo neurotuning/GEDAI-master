@@ -26,11 +26,6 @@ if ~isa(eeg_data, 'double') && ~isa(eeg_data, 'single')
     eeg_data = double(eeg_data); % Only cast if not already float
 end
 
-% Ensure refCOV matches precision of eeg_data
-refCOV = cast(refCOV, 'like', eeg_data);
-refCOV = real(refCOV);
-refCOV = (refCOV + refCOV') / 2;
-
 % Default signal_type if not provided
 if nargin < 9 || isempty(signal_type)
     signal_type = 'eeg'; 
@@ -51,9 +46,9 @@ if nargin < 12 || isempty(smoothing_window_seconds)
     smoothing_window_seconds = Inf;
 end
 
-% Trace-normalize both refCOV and input data amplitude so GEVD eigenvalues
-% and SENSAI log-thresholds are strictly invariant to physical units (uV vs V vs T)
-% and arbitrary reference covariance scaling.
+% Trace-normalize both refCOV (in double precision before casting) and input data amplitude
+% so GEVD eigenvalues and SENSAI log-thresholds are strictly invariant to physical units
+% (uV vs V vs T) and arbitrary reference covariance scaling.
 refCOV_d = double(real(refCOV));
 refCOV_d = (refCOV_d + refCOV_d') / 2;
 ref_tr = trace(refCOV_d);

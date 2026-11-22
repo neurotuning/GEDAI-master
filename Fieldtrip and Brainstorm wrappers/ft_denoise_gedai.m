@@ -14,7 +14,8 @@ function [data_clean, data_artifacts, SENSAI_score, SENSAI_score_per_band, artif
 %                                 Or integer determining deartifacting strength with range [0 10]. Stronger threshold type ("auto+") might remove more noise at the
 %                                 expense of signal, while milder threshold. ("auto-") might retain more signal at the expense of noise.
 %                         
-%   cfg.epoch_size               (double)  - Epoch size in wave CYCLES. [Default: 12]
+%   cfg.epoch_size               (double or char) - Epoch size in wave CYCLES, or 'optimize'. [Default: 12]
+%   cfg.smoothing_window_seconds (double or char) - Sliding window (s), Inf=all, or 'optimize'. [Default: Inf]
 %   cfg.lowcut_frequency         (double)  - Low-cut frequency in Hz. [Default: 0.1]
 %   cfg.ref_matrix_type          (char or matrix) - Leadfield reference. [Default: 'auto']
 %                                   Matrix used as a reference for deartifacting.

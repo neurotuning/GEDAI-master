@@ -41,7 +41,9 @@ maxSENSAIScore = -negMaxSENSAIScore;
 
     function objective = SENSAIObjective(artifact_threshold, refCOV, Eval, Evec, noise_multiplier_obj, cov_total, evecs_Template_cov_obj,signal_type, SSI_top_PCs)
         % Compute the negative SENSAI score for the objective function
+        % Quantize to 1e-10 so 1-ULP floating differences on flat SENSAI plateaus
+        % do not diverge Brent/golden-section steps across unit scalings.
         [~, ~, SENSAI_score] = SENSAI(artifact_threshold, refCOV, Eval, Evec, noise_multiplier_obj, cov_total, evecs_Template_cov_obj, signal_type, SSI_top_PCs);
-        objective = -SENSAI_score;
+        objective = round(-SENSAI_score * 1e10) * 1e-10;
     end
 end

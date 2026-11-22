@@ -27,7 +27,8 @@
 %                                 Default is "auto".
 %
 %   epoch_size_in_cycles        - Epoch size in number of wave cycles for each
-%                                 wavelet band. Default is 12.
+%                                 wavelet band (default = 12), or "optimize"
+%                                 ("bayesopt") to tune jointly via BayesOpt.
 %
 %   lowcut_frequency            - Low-cut frequency in Hz (zero-phase Haar wavelet
 %                                 high-pass). Default is 0.1 Hz (suitable for general
@@ -73,7 +74,8 @@
 %
 %   smoothing_window_seconds    - Window size (in seconds) for sliding threshold adaptation
 %                                 to account for signal non-stationarities over time.
-%                                 Set to Inf (default) to use a fixed global threshold.
+%                                 Set to Inf (default) to use a fixed global threshold, or
+%                                 "optimize" ("bayesopt") to tune jointly via BayesOpt.
 %
 % Outputs:
 %
@@ -117,6 +119,8 @@ function [EEGclean, EEGartifacts, SENSAI_score, SENSAI_score_per_band, artifact_
 if nargin < 2 || isempty(artifact_threshold_type)
     artifact_threshold_type = 'auto';
 end
+orig_threshold_arg = artifact_threshold_type;
+opt_strength = is_opt_keyword(artifact_threshold_type);
 if isnumeric(artifact_threshold_type)
     threshold_com_str = num2str(artifact_threshold_type);
     threshold_label = threshold_com_str;
@@ -137,6 +141,22 @@ else
 end
 if nargin < 3 || isempty(epoch_size_in_cycles)
     epoch_size_in_cycles = 12;  % Note: Number of wave CYCLES per epoch across wavelet bands (default = 12 cycles)
+end
+orig_epoch_arg = epoch_size_in_cycles;
+opt_epoch_size = false;
+if ischar(epoch_size_in_cycles) || isstring(epoch_size_in_cycles)
+    ep_str = strtrim(char(epoch_size_in_cycles));
+    if is_opt_keyword(ep_str)
+        opt_epoch_size = true;
+        epoch_com_str = ['''' ep_str ''''];
+        epoch_size_in_cycles = 12;
+    else
+        epoch_size_in_cycles = str2double(ep_str);
+        if isnan(epoch_size_in_cycles), epoch_size_in_cycles = 12; end
+        epoch_com_str = num2str(epoch_size_in_cycles);
+    end
+else
+    epoch_com_str = num2str(epoch_size_in_cycles);
 end
 if nargin < 4 || isempty(lowcut_frequency)
     lowcut_frequency = 0.1; %  exclude all wavelet bands below this frequency (default = 0.1 Hz)
@@ -221,6 +241,22 @@ end
 
 if nargin < 11 || isempty(smoothing_window_seconds)
     smoothing_window_seconds = Inf; % default: use whole file (no sliding window)
+end
+orig_window_arg = smoothing_window_seconds;
+opt_sliding_window = false;
+if ischar(smoothing_window_seconds) || isstring(smoothing_window_seconds)
+    win_str = strtrim(char(smoothing_window_seconds));
+    if is_opt_keyword(win_str)
+        opt_sliding_window = true;
+        window_com_str = ['''' win_str ''''];
+        smoothing_window_seconds = Inf;
+    else
+        smoothing_window_seconds = str2double(win_str);
+        if isnan(smoothing_window_seconds), smoothing_window_seconds = Inf; end
+        window_com_str = num2str(smoothing_window_seconds);
+    end
+else
+    window_com_str = num2str(smoothing_window_seconds);
 end
 % Validate signal_type
 if ~ismember(lower(signal_type), {'eeg', 'meg'})
@@ -314,7 +350,7 @@ if ENOVA_threshold_per_channel < inf
 
     % Run GEDAI with channel rejection disabled (inf) to identify bad channels
     % Also disable epoch rejection in pass 1 so channel variance isn't computed on incomplete data
-    [~, ~, ~, ~, ~, mean_ENOVA_p1, ENOVA_per_epoch_p1, ~, ~, ENOVA_per_channel_val_p1] = GEDAI(EEG_p1, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type_p1, parallelize, false, inf, inf, signal_type, smoothing_window_seconds, output_reference_channel, struct('silent', true, 'k_channel_multiplier', k_channel_multiplier));
+    [~, ~, ~, ~, ~, mean_ENOVA_p1, ENOVA_per_epoch_p1, ~, ~, ENOVA_per_channel_val_p1] = GEDAI(EEG_p1, orig_threshold_arg, orig_epoch_arg, lowcut_frequency, ref_matrix_type_p1, parallelize, false, inf, inf, signal_type, orig_window_arg, output_reference_channel, struct('silent', true, 'k_channel_multiplier', k_channel_multiplier));
 
     clear EEGclean_p1 EEGartifacts_p1; % Free memory
 
@@ -361,7 +397,7 @@ if ENOVA_threshold_per_channel < inf
         % --- PASS 2 ---
         disp([newline '--- PASS 2: Processing reduced data with global epoch thresholds ---']);
         [EEGclean, EEGartifacts, SENSAI_score, SENSAI_score_per_band, artifact_threshold_per_band, mean_ENOVA, ENOVA_per_epoch, com, ENOVA_per_band] = ...
-            GEDAI(EEG_reduced, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type_reduced, parallelize, false, ENOVA_threshold_per_epoch, inf, signal_type, smoothing_window_seconds, output_reference_channel, ENOVA_per_epoch_p1, ...
+            GEDAI(EEG_reduced, orig_threshold_arg, orig_epoch_arg, lowcut_frequency, ref_matrix_type_reduced, parallelize, false, ENOVA_threshold_per_epoch, inf, signal_type, orig_window_arg, output_reference_channel, ENOVA_per_epoch_p1, ...
             struct('original_channel_threshold', original_channel_threshold, 'num_channels_rejected', length(channels_to_remove), 'total_original_channels', size(EEGin.data, 1), 'k_channel_multiplier', k_channel_multiplier));
 
         % --- INTERPOLATION ---
@@ -446,10 +482,10 @@ if ENOVA_threshold_per_channel < inf
         end
         if isempty(output_reference_channel)
             com = sprintf('EEG = GEDAI(EEG, %s, %s,  %s, ''%s'', %d,  %d, %s, %s, ''%s'', %s);', ...
-                threshold_com_str, num2str(epoch_size_in_cycles), num2str(lowcut_frequency), ref_matrix_type_str, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, num2str(smoothing_window_seconds));
+                threshold_com_str, epoch_com_str, num2str(lowcut_frequency), ref_matrix_type_str, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, window_com_str);
         else
             com = sprintf('EEG = GEDAI(EEG, %s, %s,  %s, ''%s'', %d,  %d, %s, %s, ''%s'', %s, ''%s'');', ...
-                threshold_com_str, num2str(epoch_size_in_cycles), num2str(lowcut_frequency), ref_matrix_type_str, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, num2str(smoothing_window_seconds), output_reference_channel);
+                threshold_com_str, epoch_com_str, num2str(lowcut_frequency), ref_matrix_type_str, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, window_com_str, output_reference_channel);
         end
 
         % Optional output re-reference to a user-specified channel label
@@ -751,18 +787,38 @@ else
     refCOV_broadband = refCOV;
 end
 use_cached_subspace = isfield(EEGin, 'etc') && isstruct(EEGin.etc) && isfield(EEGin.etc, 'GEDAI_use_cached_invariants') && logical(EEGin.etc.GEDAI_use_cached_invariants);
-if (ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) && (strcmpi(char(artifact_threshold_type), 'optimize') || strcmpi(char(artifact_threshold_type), 'bayesopt'))
-    GEDAI_compute_band_z3_scales(EEGavRef.data, EEGavRef.srate, refCOV_broadband, 'auto', signal_type, epoch_size_in_cycles, lowcut_frequency, k_channel_multiplier, false);
+any_opt = opt_strength || opt_epoch_size || opt_sliding_window;
+if any_opt && ~use_cached_subspace
+    prewarm_thr = artifact_threshold_type;
+    if opt_strength, prewarm_thr = 'auto'; end
+    GEDAI_compute_band_z3_scales(EEGavRef.data, EEGavRef.srate, refCOV_broadband, prewarm_thr, signal_type, epoch_size_in_cycles, lowcut_frequency, k_channel_multiplier, false);
 end
 bayesopt_results = [];
-if (ischar(artifact_threshold_type) || isstring(artifact_threshold_type)) && (strcmpi(char(artifact_threshold_type), 'optimize') || strcmpi(char(artifact_threshold_type), 'bayesopt'))
+if any_opt
     bo_ref_arg = refCOV;
     if strcmpi(reference_mode, 'REST')
         bo_ref_arg = ref_matrix_type;
     end
-    [opt_scale, ~, bayesopt_results, selected_opt_type] = GEDAI_bayesopt_strength(EEGin.data, EEGin.srate, EEGin.chanlocs, bo_ref_arg, 12, double(~silent_mode), visualize_artifacts, signal_type, epoch_size_in_cycles, lowcut_frequency, parallelize, reference_mode);
-    artifact_threshold_type = selected_opt_type;
-    threshold_label = sprintf('optimize (%.2fx)', opt_scale);
+    bo_opts = struct( ...
+        'opt_strength',         opt_strength, ...
+        'opt_epoch_size',       opt_epoch_size, ...
+        'opt_sliding_window',   opt_sliding_window, ...
+        'fixed_threshold_type', artifact_threshold_type, ...
+        'fixed_epoch_size',     epoch_size_in_cycles, ...
+        'fixed_sliding_window', smoothing_window_seconds, ...
+        'lowcut_frequency',     lowcut_frequency, ...
+        'signal_type',          signal_type, ...
+        'parallelize',          parallelize, ...
+        'reference_mode',       reference_mode, ...
+        'verbose',              double(~silent_mode), ...
+        'plot_opt',             visualize_artifacts, ...
+        'k_channel_multiplier', k_channel_multiplier ...
+    );
+    [opt_out, bayesopt_results] = GEDAI_bayesopt_params(EEGin.data, EEGin.srate, EEGin.chanlocs, bo_ref_arg, bo_opts);
+    artifact_threshold_type  = opt_out.threshold_type;
+    epoch_size_in_cycles     = opt_out.epoch_size_in_cycles;
+    smoothing_window_seconds = opt_out.smoothing_window_seconds;
+    threshold_label          = opt_out.threshold_label;
 end
 broadband_artifact_threshold_type = artifact_threshold_type;
 broadband_minThreshold = -4;
@@ -1147,10 +1203,10 @@ if ~ischar(ref_matrix_type)
 end
 if isempty(output_reference_channel)
     com = sprintf('EEG = GEDAI(EEG, %s, %s,  %s, ''%s'', %d,  %d, %s, %s, ''%s'', %s);', ...
-        threshold_com_str, num2str(epoch_size_in_cycles), num2str(lowcut_frequency), ref_matrix_type, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, num2str(smoothing_window_seconds));
+        threshold_com_str, epoch_com_str, num2str(lowcut_frequency), ref_matrix_type, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, window_com_str);
 else
     com = sprintf('EEG = GEDAI(EEG, %s, %s,  %s, ''%s'', %d,  %d, %s, %s, ''%s'', %s, ''%s'');', ...
-        threshold_com_str, num2str(epoch_size_in_cycles), num2str(lowcut_frequency), ref_matrix_type, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, num2str(smoothing_window_seconds), output_reference_channel);
+        threshold_com_str, epoch_com_str, num2str(lowcut_frequency), ref_matrix_type, parallelize, visualize_artifacts, num2str(ENOVA_threshold_per_epoch), num2str(original_channel_threshold), signal_type, window_com_str, output_reference_channel);
 end
 
 if visualize_artifacts
@@ -1452,7 +1508,14 @@ EEGclean.etc.GEDAI.w_macro = w_macro_subspace;
 EEGclean.etc.GEDAI.m_eff_eeg = m_eff_eeg_subspace;
 EEGclean.etc.GEDAI.dip_frac = dip_frac_subspace;
 EEGclean.etc.GEDAI.leadfield_method = resolved_leadfield_method;
-EEGclean.etc.GEDAI.threshold_label = threshold_label; if ~isempty(bayesopt_results), EEGclean.etc.GEDAI.bayesopt_results = bayesopt_results; EEGclean.etc.GEDAI.optimal_auto_scale = bayesopt_results.OptimalAutoScale; end
+EEGclean.etc.GEDAI.threshold_label = threshold_label;
+if ~isempty(bayesopt_results)
+    EEGclean.etc.GEDAI.bayesopt_results = bayesopt_results;
+    EEGclean.etc.GEDAI.optimal_auto_scale = bayesopt_results.OptimalAutoScale;
+    EEGclean.etc.GEDAI.optimal_epoch_size_in_cycles = bayesopt_results.OptimalEpochSize;
+    EEGclean.etc.GEDAI.optimal_smoothing_window_seconds = bayesopt_results.OptimalSlidingWindow;
+    EEGclean.etc.GEDAI.optimized_params = bayesopt_results.OptimizedParams;
+end
 if has_flat_recording_ref
     EEGclean.etc.GEDAI.flat_recording_reference = strjoin(flat_ref_labels, ', ');
 elseif is_external_recording_ref
@@ -1479,10 +1542,10 @@ if visualize_artifacts && ~isempty(refCOV)
 end
 
 if isempty(com)
-    com = sprintf('EEG = GEDAI(EEG, %s, %g, %g, ''%s'', %d, %d, %g, %g, ''%s'', %g, ''%s'');', ...
-        threshold_com_str, epoch_size_in_cycles, lowcut_frequency, char(string(ref_matrix_type)), ...
+    com = sprintf('EEG = GEDAI(EEG, %s, %s, %g, ''%s'', %d, %d, %g, %g, ''%s'', %s, ''%s'');', ...
+        threshold_com_str, epoch_com_str, lowcut_frequency, char(string(ref_matrix_type)), ...
         double(parallelize), double(visualize_artifacts), ENOVA_threshold_per_epoch, ...
-        ENOVA_threshold_per_channel, signal_type, smoothing_window_seconds, output_reference_channel);
+        ENOVA_threshold_per_channel, signal_type, window_com_str, output_reference_channel);
 end
 
 % Add command history to EEGLAB structure
@@ -2372,4 +2435,9 @@ for f = 1:num_proc
         band_threshold_types{f} = sprintf('auto:%.6f', GEDAI_sc_to_strength(sc_band_0));
     end
 end
+end
+
+function tf = is_opt_keyword(val)
+tf = (ischar(val) || (isstring(val) && isscalar(val))) && ...
+     ismember(lower(strtrim(char(val))), {'optimize', 'bayesopt'});
 end

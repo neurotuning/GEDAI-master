@@ -19,6 +19,7 @@ tests = {
     'ENOVAZeroVarianceGuard',       @test_enova_zero_variance_guard;
     'SafeLabelMatching',            @test_safe_label_matching;
     'WrappersAndREST',              @test_wrappers_and_rest;
+    'JointMultiParamOptimize',      @test_joint_multiparam_optimize;
 };
 
 n_tests = size(tests, 1);
@@ -365,4 +366,43 @@ issues_ft  = checkcode(fullfile(p_dir, 'Fieldtrip and Brainstorm wrappers', 'ft_
 assert(isempty(strfind(strjoin({issues_bst.message}, ';'), 'Parse error')) && isempty(strfind(strjoin({issues_ft.message}, ';'), 'Parse error')), 'Syntax issue in wrapper!'); %#ok<STREMP>
 
 msg = 'interpolated=projection, REST+optimize OK, ft_denoise in-memory OK';
+end
+
+function msg = test_joint_multiparam_optimize()
+[EEG, ~] = make_synthetic_19ch_eeg(35, 200, 77);
+
+% 1. Exercise all three 1D 'optimize' modes (silent=true fast grid check)
+[~, O_str] = evalc('GEDAI(EEG, ''optimize'', 12,          0.5, ''precomputed'', false, false, inf, inf, ''eeg'', Inf,        ''AvgRef'', struct(''silent'', true));');
+[~, O_ep]  = evalc('GEDAI(EEG, ''auto'',     ''optimize'', 0.5, ''precomputed'', false, false, inf, inf, ''eeg'', Inf,        ''AvgRef'', struct(''silent'', true));');
+[~, O_win] = evalc('GEDAI(EEG, ''auto'',     12,          0.5, ''precomputed'', false, false, inf, inf, ''eeg'', ''optimize'', ''AvgRef'', struct(''silent'', true));');
+
+assert(all(isfinite(O_str.data(:))) && isequal(O_str.etc.GEDAI.optimized_params, {'strength'}), '1D strength metadata mismatch');
+assert(all(isfinite(O_ep.data(:)))  && isequal(O_ep.etc.GEDAI.optimized_params, {'epoch_size'}), '1D epoch_size metadata mismatch');
+assert(all(isfinite(O_win.data(:))) && isequal(O_win.etc.GEDAI.optimized_params, {'sliding_window'}), '1D sliding_window metadata mismatch');
+
+% 2. 2D optimize (strength + sliding_window) + history string check
+[~, O_2d] = evalc('GEDAI(EEG, ''optimize'', 12, 0.5, ''precomputed'', false, false, inf, inf, ''eeg'', ''optimize'', ''AvgRef'', struct(''silent'', true));');
+assert(all(isfinite(O_2d.data(:))) && isequal(O_2d.etc.GEDAI.optimized_params, {'strength', 'sliding_window'}), '2D optimized_params mismatch');
+assert(contains(O_2d.history, '''optimize'''), 'History com missing optimize keyword in 2D mode.');
+
+% 3. Full 3D BayesOpt (silent=false) + scale invariance + determinism + caller RNG preservation
+EEG_v = EEG; EEG_v.data = EEG.data * 1e-6;
+rng(2026, 'twister'); expected_r = rand();
+rng(2026, 'twister');
+[~, O_3d_a] = evalc('GEDAI(EEG,   ''optimize'', ''optimize'', 0.5, ''precomputed'', false, false, inf, inf, ''eeg'', ''optimize'', ''AvgRef'', struct(''silent'', false));');
+assert(isequal(rand(), expected_r), 'Caller RNG state was modified by 3D joint bayesopt.');
+rng(999, 'twister');
+[~, O_3d_b] = evalc('GEDAI(EEG_v, ''optimize'', ''optimize'', 0.5, ''precomputed'', false, false, inf, inf, ''eeg'', ''optimize'', ''AvgRef'', struct(''silent'', false));');
+
+assert(isequal(O_3d_a.etc.GEDAI.optimized_params, {'strength', 'epoch_size', 'sliding_window'}), '3D optimized_params mismatch');
+rel_scale_3d = norm(O_3d_b.data * 1e6 - O_3d_a.data, 'fro') / norm(O_3d_a.data, 'fro');
+assert(rel_scale_3d < 1e-8, '3D Joint BayesOpt scale+determinism mismatch: %.3e', rel_scale_3d);
+
+% 4. Static checkcode check on GUI & BayesOpt helper (no Parse errors)
+p_dir = fileparts(fileparts(mfilename('fullpath')));
+issues_gui = checkcode(fullfile(p_dir, 'pop_GEDAI.m'));
+issues_bo  = checkcode(fullfile(p_dir, 'auxiliaries', 'GEDAI_bayesopt_params.m'));
+assert(isempty(strfind(strjoin({issues_gui.message}, ';'), 'Parse error')) && isempty(strfind(strjoin({issues_bo.message}, ';'), 'Parse error')), 'Syntax error in pop_GEDAI or GEDAI_bayesopt_params!'); %#ok<STREMP>
+
+msg = sprintf('1D/2D/3D OK, 3D scale+det=%.2e, GUI checkcode OK', rel_scale_3d);
 end

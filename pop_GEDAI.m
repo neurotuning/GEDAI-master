@@ -81,13 +81,16 @@ p.parse(varargin{:}); % Parse the input arguments
 % Create GUI for parameter input
 str_strength = [pad_center('auto') '|' ...
                 pad_center('auto+') '|' ...
-                pad_center('auto-') '|' pad_center('optimize')];
+                pad_center('auto-')];
 
-uilist = { ...    
-    {'style' 'text' 'string' 'Denoising strength'}    {'style' 'popupmenu' 'string' str_strength 'horizontalalignment' 'center'} ...
-    {'style' 'text' 'string' 'Epoch size (wave cycles)'} {'style' 'edit' 'string' num2str(epoch_size_in_cycles) 'tag' 'epoch_size_in_cycles' 'horizontalalignment' 'center'} ...
+cb_opt_toggle = @(src, tag_target) set(findobj(get(src, 'Parent'), 'tag', tag_target), ...
+    'Enable', char(string(ternary_enable(get(src, 'Value')))));
+
+uilist = { ...
+    {'style' 'text' 'string' 'Denoising strength'}    {'style' 'popupmenu' 'string' str_strength 'tag' 'strength_popup' 'horizontalalignment' 'center'} {'style' 'checkbox' 'string' ' Optimize' 'tag' 'opt_strength' 'value' 0 'callback' @(src,~) cb_opt_toggle(src, 'strength_popup')} ...
+    {'style' 'text' 'string' 'Epoch size (wave cycles)'} {'style' 'edit' 'string' num2str(epoch_size_in_cycles) 'tag' 'epoch_size_in_cycles' 'horizontalalignment' 'center'} {'style' 'checkbox' 'string' ' Optimize' 'tag' 'opt_epoch_size' 'value' 0 'callback' @(src,~) cb_opt_toggle(src, 'epoch_size_in_cycles')} ...
     {'style' 'text' 'string' 'Low-cut frequency (Hz)'} {'style' 'edit' 'string' num2str(lowcut_frequency) 'tag' 'lowcut_frequency' 'horizontalalignment' 'center'} ...
-    {'style' 'text' 'string' 'Sliding window (seconds, Inf=all)'} {'style' 'edit' 'string' num2str(smoothing_window_seconds_default) 'tag' 'smoothing_window_seconds' 'horizontalalignment' 'center'} ...
+    {'style' 'text' 'string' 'Sliding window (seconds, Inf=all)'} {'style' 'edit' 'string' num2str(smoothing_window_seconds_default) 'tag' 'smoothing_window_seconds' 'horizontalalignment' 'center'} {'style' 'checkbox' 'string' ' Optimize' 'tag' 'opt_sliding_window' 'value' 0 'callback' @(src,~) cb_opt_toggle(src, 'smoothing_window_seconds')} ...
     {'style' 'checkbox' 'string' ' Reject bad channels (ENOVA threshold):' 'tag' 'reject_channels_by_enova' 'value' 0} {'style' 'edit' 'string' num2str(ENOVA_threshold_per_channel) 'tag' 'ENOVA_threshold_per_channel' 'horizontalalignment' 'center'} ...
     {'style' 'checkbox' 'string' ' Reject bad epochs (ENOVA threshold):' 'tag' 'reject_epochs_by_enova' 'value' 0} {'style' 'edit' 'string' num2str(ENOVA_threshold_per_epoch) 'tag' 'ENOVA_threshold_per_epoch' 'horizontalalignment' 'center'} ...
     {} ...
@@ -96,24 +99,41 @@ uilist = { ...
     {'style' 'checkbox' 'string' ' Parallel processing ( > RAM)' 'tag' 'parallel_processing' 'Value' 1} ...
     {'style' 'checkbox' 'string' ' Artifact visualization' 'tag' 'visualization_A' 'Value' 1} ...
 };
-geometry = { [1.4, 1] [1.4, 1] [1.4, 1] [1.4, 1] [1.4, 1] [1.4, 1] [1] [1.4, 1] [1.4, 1] [1] [1] };
+geometry = { [1.3, 0.85, 0.55] [1.3, 0.85, 0.55] [1.3, 1.4] [1.3, 0.85, 0.55] [1.3, 1.4] [1.3, 1.4] [1] [1.3, 1.4] [1.3, 1.4] [1] [1] };
 title = '  GEDAI denoising toolbox |  v1.9  ';
 
 % Get user input
-[userInput, ~, ~, out] = inputgui( 'geometry', geometry, 'uilist', uilist, 'helpcom', 'help(''GEDAI'')', 'title', title, 'skipline', 'off');
+[~, ~, ~, out] = inputgui( 'geometry', geometry, 'uilist', uilist, 'helpcom', 'help(''GEDAI'')', 'title', title, 'skipline', 'off');
 if isempty(out), return; end
 
-threshold_cell = {'auto', 'auto+', 'auto-', 'optimize'};
-artifact_threshold = threshold_cell{userInput{1}};
+threshold_cell = {'auto', 'auto+', 'auto-'};
+if isfield(out, 'opt_strength') && logical(out.opt_strength)
+    artifact_threshold = 'optimize';
+else
+    str_idx = str2double(string(out.strength_popup));
+    if ~isfinite(str_idx) || str_idx < 1 || str_idx > numel(threshold_cell), str_idx = 1; end
+    artifact_threshold = threshold_cell{round(str_idx)};
+end
 ref_matrix_type = 'auto';
 
-epoch_size_in_cycles = str2double(out.epoch_size_in_cycles);
+ep_raw_str = strtrim(char(out.epoch_size_in_cycles));
+if (isfield(out, 'opt_epoch_size') && logical(out.opt_epoch_size)) || any(strcmpi(ep_raw_str, {'optimize', 'bayesopt'}))
+    epoch_size_in_cycles = 'optimize';
+else
+    epoch_size_in_cycles = str2double(ep_raw_str);
+    if isnan(epoch_size_in_cycles), epoch_size_in_cycles = 12; end
+end
 lowcut_frequency = str2double(out.lowcut_frequency);
 
-% Parse smoothing window (allow 'Inf' string)
-smoothing_window_seconds = str2double(out.smoothing_window_seconds);
-if isnan(smoothing_window_seconds)
-    smoothing_window_seconds = Inf;
+% Parse smoothing window (allow 'Inf' or 'optimize')
+win_raw_str = strtrim(char(out.smoothing_window_seconds));
+if (isfield(out, 'opt_sliding_window') && logical(out.opt_sliding_window)) || any(strcmpi(win_raw_str, {'optimize', 'bayesopt'}))
+    smoothing_window_seconds = 'optimize';
+else
+    smoothing_window_seconds = str2double(win_raw_str);
+    if isnan(smoothing_window_seconds)
+        smoothing_window_seconds = Inf;
+    end
 end
 
 if out.reject_epochs_by_enova
@@ -175,4 +195,12 @@ end
   
 EEG = eegh(com, EEG); % update EEG.history
 
+end
+
+function st = ternary_enable(is_opt)
+if logical(is_opt)
+    st = 'off';
+else
+    st = 'on';
+end
 end
