@@ -362,22 +362,21 @@ numpoints = size(values,2);
 Gelec = computeg(xelec,yelec,zelec,xelec,yelec,zelec);
 Gsph  = computeg(xbad,ybad,zbad,xelec,yelec,zelec);
 
-% compute solution for parameters C
-% ---------------------------------
-meanvalues = mean(values); 
-values = values - repmat(meanvalues, [size(values,1) 1]); % make mean zero
-
-values = [values;zeros(1,numpoints)];
-C = pinv([Gelec;ones(1,length(Gelec))]) * values;
-clear values;
+% compute solution for parameters C in time chunks to keep peak memory bounded
+% ----------------------------------------------------------------------------
+P_aug = pinv([Gelec; ones(1, length(Gelec))]);
 allres = zeros(newchans, numpoints);
-
-% apply results
-% -------------
-for j = 1:size(Gsph,1)
-    allres(j,:) = sum(C .* repmat(Gsph(j,:)', [1 size(C,2)]));        
+blk = 65536;
+for c1 = 1:blk:numpoints
+    c2 = min(numpoints, c1 + blk - 1);
+    c_len = c2 - c1 + 1;
+    val_sub = double(values(:, c1:c2));
+    m_blk = mean(val_sub, 1);
+    C_blk = P_aug * [val_sub - m_blk; zeros(1, c_len)];
+    for j = 1:size(Gsph, 1)
+        allres(j, c1:c2) = sum(C_blk .* Gsph(j, :)', 1) + m_blk;
+    end
 end
-allres = allres + repmat(meanvalues, [size(allres,1) 1]);
 
 % compute G function
 % ------------------

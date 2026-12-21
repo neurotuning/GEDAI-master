@@ -296,11 +296,12 @@ if ENOVA_threshold_per_channel < inf
         ref_matrix_type_p1 = ref_matrix_type;
     end
 
-    % Run GEDAI with channel rejection disabled (inf) to identify bad channels
-    % Also disable epoch rejection in pass 1 so channel variance isn't computed on incomplete data
-    [~, ~, ~, ~, ~, mean_ENOVA_p1, ENOVA_per_epoch_p1, ~, ~, ENOVA_per_channel_val_p1] = GEDAI(EEG_p1, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type_p1, parallelize, false, inf, inf, signal_type, smoothing_window_seconds, output_reference_channel, struct('silent', true, 'k_channel_multiplier', k_channel_multiplier));
-
-    clear EEGclean_p1 EEGartifacts_p1; % Free memory
+    % Run GEDAI with channel rejection disabled (inf) to identify bad channels.
+    % Note: silent=true is required here so original_channel_threshold / total_original_channels
+    % populate the eegh history string (com_p1) identically to Pass 2 if Pass 1 is reused directly.
+    [EEGclean_p1, EEGartifacts_p1, SENSAI_score_p1, SENSAI_score_per_band_p1, artifact_threshold_per_band_p1, mean_ENOVA_p1, ENOVA_per_epoch_p1, com_p1, ENOVA_per_band_p1, ENOVA_per_channel_val_p1] = ...
+        GEDAI(EEG_p1, artifact_threshold_type, epoch_size_in_cycles, lowcut_frequency, ref_matrix_type_p1, parallelize, false, inf, inf, signal_type, smoothing_window_seconds, output_reference_channel, ...
+        struct('silent', true, 'k_channel_multiplier', k_channel_multiplier, 'original_channel_threshold', original_channel_threshold, 'num_channels_rejected', 0, 'total_original_channels', size(EEGin.data, 1)));
 
     noisy_channels_p1_idx = find(ENOVA_per_channel_val_p1 > ENOVA_threshold_per_channel);
     noisy_channels = good_channels_p1(noisy_channels_p1_idx);
@@ -321,10 +322,49 @@ if ENOVA_threshold_per_channel < inf
     ENOVA_per_channel_val(flat_channels) = Inf; % Flat channels are completely artificial
 
     if isempty(channels_to_remove)
+        % Because channels_to_remove is the union of flat and noisy channels, empty means
+        % EEG_p1 was identical to EEGin; when epoch rejection and plots are also disabled,
+        % Pass 2 would execute the exact same pipeline a second time.
+        if ENOVA_threshold_per_epoch == inf && ~visualize_artifacts
+            disp([newline 'No bad channels found. Using Pass 1 denoised output directly.']);
+            EEGclean = EEGclean_p1;
+            EEGartifacts = EEGartifacts_p1;
+            SENSAI_score = SENSAI_score_p1;
+            SENSAI_score_per_band = SENSAI_score_per_band_p1;
+            artifact_threshold_per_band = artifact_threshold_per_band_p1;
+            mean_ENOVA = mean_ENOVA_p1;
+            ENOVA_per_epoch = ENOVA_per_epoch_p1;
+            com = com_p1;
+            ENOVA_per_band = ENOVA_per_band_p1;
+            ENOVA_per_channel = ENOVA_per_channel_val;
+            if ~silent_mode
+                if exist('eegh', 'file')
+                    EEGclean = eegh(com, EEGclean);
+                end
+                disp([newline 'SENSAI score: ' num2str(round(SENSAI_score, 2, 'significant'))]);
+                disp(['Mean ENOVA: ' num2str(round(mean_ENOVA * 100, 2, 'significant')) ' %']);
+                num_bad_ep_det = sum(ENOVA_per_epoch > 0.95);
+                pct_bad_ep_det = 100 * num_bad_ep_det / length(ENOVA_per_epoch);
+                disp(['Bad epochs detected: ' num2str(round(pct_bad_ep_det, 1)) ' % (' num2str(num_bad_ep_det) ' out of ' num2str(length(ENOVA_per_epoch)) ' epochs)']);
+                disp(['Bad channels rejected: 0 % (0 out ' num2str(size(EEGin.data, 1)) ' channels)']);
+                disp(['Elapsed time: ' num2str(round(toc(tStart), 2, 'significant')) ' seconds' newline]);
+                if smoothing_window_seconds ~= Inf
+                    disp('Note: Threshold successfully adapted to non-stationarities over time.');
+                end
+                if has_flat_recording_ref
+                    GEDAI_warn_flat_recording_reference(flat_ref_labels, reference_mode);
+                elseif is_external_recording_ref
+                    GEDAI_warn_external_recording_reference(external_ref_label);
+                end
+            end
+            return;
+        end
+        clear EEGclean_p1 EEGartifacts_p1;
         disp([newline 'No bad channels found. Proceeding with standard pass.']);
         % Set to inf to prevent recursion, and let the rest of the script run normally
         ENOVA_threshold_per_channel = inf;
     else
+        clear EEGclean_p1 EEGartifacts_p1;
         disp([newline 'Found ' num2str(length(channels_to_remove)) ' bad channels. Removing them and running Pass 2...']);
 
         % Remove bad channels
@@ -651,27 +691,10 @@ if ~isempty(bands_to_zero)
     if ~success
         try
             disp('Attempting CPU processing (Double Precision)...');
-            data_cpu = EEGavRef.data';
-            low_freq_noise = zeros(size(data_cpu), 'like', data_cpu);
-            for b = 1:length(bands_to_zero)
-                band_idx = bands_to_zero(b);
-                low_freq_noise = low_freq_noise + stateful_modwt_single_band(data_cpu, wavelet_type, hp_wavelet_levels, band_idx);
-            end
-
-            EEGavRef.data = EEGavRef.data - low_freq_noise';
-            clear data_cpu low_freq_noise;
+            EEGavRef.data = EEGavRef.data - gedai_haar_band(EEGavRef.data, wavelet_type, hp_wavelet_levels, bands_to_zero);
         catch
             disp('CPU (Double) failed. Attempting CPU (Single Precision)...');
-            % Single precision fallback for OOM
-            data_cpu = single(EEGavRef.data');
-            low_freq_noise = zeros(size(data_cpu), 'like', data_cpu);
-            for b = 1:length(bands_to_zero)
-                band_idx = bands_to_zero(b);
-                low_freq_noise = low_freq_noise + stateful_modwt_single_band(data_cpu, wavelet_type, hp_wavelet_levels, band_idx);
-            end
-
-            EEGavRef.data = EEGavRef.data - double(low_freq_noise');
-            clear data_cpu low_freq_noise;
+            EEGavRef.data = EEGavRef.data - double(gedai_haar_band(single(EEGavRef.data), wavelet_type, hp_wavelet_levels, bands_to_zero));
         end
     end
     clear restore_warnings;
@@ -718,8 +741,8 @@ end
 %% ------------------ GEDAI Spectral------------------------------
 
 % Second pass: Wavelet decomposition and per-band denoising
-% MEMORY OPTIMIZED: Use incremental band processing instead of full decomposition
-unfiltered_data = cleaned_broadband_data';
+% MEMORY OPTIMIZED: Keep (Channels x Samples) layout without full transpose copy
+unfiltered_data = cleaned_broadband_data;
 wavelet_type = 'haar';
 
 % Calculate required number of wavelet levels for spectral decomposition
@@ -765,6 +788,7 @@ else
     lowest_wavelet_bands_to_exclude = sum(upper_frequencies <= lowcut_frequency);
 end
 num_bands_to_process = number_of_discrete_wavelet_bands - lowest_wavelet_bands_to_exclude;
+% Keep output vector lengths aligned with total wavelet bands before any short-recording adjustment
 total_processed_bands = num_bands_to_process + 1;
 SENSAI_score_per_band = zeros(1, total_processed_bands);
 artifact_threshold_per_band = zeros(1, total_processed_bands);
@@ -786,7 +810,9 @@ if num_bands_to_process > 0 && lowcut_frequency >= 0.5
         lowcut_frequency = upper_frequencies(lowest_band_to_process_idx);
         lowest_wavelet_bands_to_exclude = sum(upper_frequencies <= lowcut_frequency);
         num_bands_to_process = number_of_discrete_wavelet_bands - lowest_wavelet_bands_to_exclude;
-
+        if num_bands_to_process <= 0
+            error('GEDAI:InsufficientData', 'EEG data length (%d samples) is too short for any wavelet band epoch.', size(EEGavRef.data, 2));
+        end
         lowest_band_to_process_idx = num_bands_to_process;
         epoch_size_lowest_band = epoch_size_in_cycles / lower_frequencies(lowest_band_to_process_idx);
         required_samples = epoch_size_lowest_band * srate;
@@ -833,8 +859,8 @@ for f = 1:num_bands_to_process
 end
 
 %% Denoise each wavelet band
-% MEMORY OPTIMIZED: Get dimensions from unfiltered data
-[num_samples, num_channels] = size(unfiltered_data);
+% MEMORY OPTIMIZED: Get dimensions from unfiltered data (Channels x Samples)
+[num_channels, num_samples] = size(unfiltered_data);
 
 % MEMORY OPTIMIZED: Use 2D accumulator with correct type
 % Pre-allocate with same precision as input data
@@ -866,8 +892,8 @@ if parallelize
 
         % MEMORY OPTIMIZED: Incremental band extraction in parallel
         parfor f = 1:num_bands_to_process
-            % Extract single band on-the-fly (no full wpt_EEG storage)
-            wavelet_data_band = stateful_modwt_single_band(const_unfiltered.Value, wavelet_type, actual_decomposition_level, f)';
+            % Extract single band on-the-fly (Channels x Samples)
+            wavelet_data_band = gedai_haar_band(const_unfiltered.Value, wavelet_type, actual_decomposition_level, f);
 
             current_epoch_size = const_epoch_sz.Value(f);
             current_minThreshold = const_band_mins.Value(f);
@@ -888,10 +914,11 @@ if parallelize
             temp_enova_scores(f) = temp_enova_val;
         end
 
-        SENSAI_score_per_band(2:end) = temp_sensai_scores;
-        artifact_threshold_per_band(2:end) = temp_thresholds;
-        artifact_threshold_array_per_band(2:end) = temp_thresholds_arrays;
-        ENOVA_per_band(2:end) = temp_enova_scores;
+        % Slot 1 is broadband; write into 2:(num_bands_to_process+1) in case InsufficientData shrunk num_bands_to_process
+        SENSAI_score_per_band(2:(num_bands_to_process + 1)) = temp_sensai_scores;
+        artifact_threshold_per_band(2:(num_bands_to_process + 1)) = temp_thresholds;
+        artifact_threshold_array_per_band(2:(num_bands_to_process + 1)) = temp_thresholds_arrays;
+        ENOVA_per_band(2:(num_bands_to_process + 1)) = temp_enova_scores;
         success_parallel = true;
     catch
         warning('Parallel processing failed: %s. Switching to double precision non-parallel processing.');
@@ -902,13 +929,14 @@ if ~parallelize || ~success_parallel
     success_serial = false;
     if parallelize && ~success_parallel
         disp('Executing fallback: Double Precision Non-Parallel Processing...');
+        wavelet_band_filtered_data(:) = 0;
     end
 
     try
         % MEMORY OPTIMIZED: Sequential processing with incremental band extraction
         for f = 1:num_bands_to_process
-            % Extract single band on-the-fly (no full wpt_EEG storage)
-            wavelet_data_band = stateful_modwt_single_band(unfiltered_data, wavelet_type, actual_decomposition_level, f)';
+            % Extract single band on-the-fly (Channels x Samples)
+            wavelet_data_band = gedai_haar_band(unfiltered_data, wavelet_type, actual_decomposition_level, f);
 
             current_epoch_size = epoch_sizes_per_wavelet_band(f);
             current_minThreshold = band_min_thresholds(f);
@@ -939,10 +967,11 @@ if ~parallelize || ~success_parallel
 
     if ~success_serial
         disp('Executing Last Resort: Single Precision Non-Parallel Processing...');
+        wavelet_band_filtered_data(:) = 0;
         unfiltered_data_single = single(unfiltered_data);
         for f = 1:num_bands_to_process
-            % Extract single band on-the-fly (no full wpt_EEG storage)
-            wavelet_data_band = stateful_modwt_single_band(unfiltered_data_single, wavelet_type, actual_decomposition_level, f)';
+            % Extract single band on-the-fly (Channels x Samples)
+            wavelet_data_band = gedai_haar_band(unfiltered_data_single, wavelet_type, actual_decomposition_level, f);
             current_epoch_size = epoch_sizes_per_wavelet_band(f);
             current_minThreshold = band_min_thresholds(f);
 
@@ -999,19 +1028,18 @@ pnts_total = size(EEGclean.data, 2);
 num_epochs_ch = floor(pnts_total / epoch_samples);
 
 if num_epochs_ch > 0
-    new_length = num_epochs_ch * epoch_samples;
-    orig_data_trunc = EEGavRef.data(:, 1:new_length);
-    noise_data_trunc = EEGartifacts.data(:, 1:new_length);
-
-    orig_epoched = reshape(orig_data_trunc, size(orig_data_trunc, 1), epoch_samples, []);
-    noise_epoched = reshape(noise_data_trunc, size(noise_data_trunc, 1), epoch_samples, []);
-
-    var_orig = var(orig_epoched, 0, 2);
-    var_noise = var(noise_epoched, 0, 2);
-    n_chans = size(orig_data_trunc, 1);
-    var_orig_2d = reshape(var_orig, n_chans, []);
-    var_noise_2d = reshape(var_noise, n_chans, []);
-    enova_ch_epochs = var_noise_2d ./ var_orig_2d;
+    n_chans = size(EEGclean.data, 1);
+    enova_ch_epochs = zeros(n_chans, num_epochs_ch, 'like', EEGclean.data);
+    ep_blk = 256;
+    for e1 = 1:ep_blk:num_epochs_ch
+        e2 = min(num_epochs_ch, e1 + ep_blk - 1);
+        nb = e2 - e1 + 1;
+        s1 = (e1 - 1) * epoch_samples + 1;
+        s2 = e2 * epoch_samples;
+        orig_ep  = reshape(EEGavRef.data(:, s1:s2),     n_chans, epoch_samples, nb);
+        noise_ep = reshape(EEGartifacts.data(:, s1:s2), n_chans, epoch_samples, nb);
+        enova_ch_epochs(:, e1:e2) = reshape(var(noise_ep, 0, 2) ./ var(orig_ep, 0, 2), n_chans, nb);
+    end
     ENOVA_per_channel = mean(enova_ch_epochs, 2);
 else
     var_artifacts_per_channel = var(EEGartifacts.data, 0, 2);
@@ -1231,9 +1259,8 @@ for i = 1:num_bands_to_process
 end
 
 enova_str_cell = cell(1, num_bands_to_process + 1);
-% ENOVA_per_band contains [Broadband, Band1, Band2, ...] if processed sequentially
-% Ensure correct indexing
-for i = 1:length(ENOVA_per_band)
+% ENOVA_per_band contains [Broadband, Band1, Band2, ...] for processed bands
+for i = 1:(num_bands_to_process + 1)
     enova_str_cell{i} = [num2str(round(ENOVA_per_band(i) * 100), '%.0f') ' %'];
 end
 
@@ -1289,7 +1316,7 @@ end
 if visualize_artifacts && ~silent_mode && smoothing_window_seconds ~= Inf
     plot_title = ['GEDAI Sliding Thresholds (' threshold_label ' | Window: ' num2str(smoothing_window_seconds) ' s | SENSAI: ' num2str(round(SENSAI_score, 1)) '%)'];
     figure('Color', 'w', 'Name', plot_title);
-    num_plots = length(artifact_threshold_array_per_band);
+    num_plots = min(length(artifact_threshold_array_per_band), num_bands_to_process + 1);
 
     % Create a tiled layout based on the number of plots (max 3 columns)
     num_cols = min(num_plots, 3);
@@ -1368,8 +1395,8 @@ if visualize_artifacts && ~isempty(refCOV)
     EEGclean.etc.GEDAI.visualization_metrics = visualization_metrics;
 end
 
-% Add command history to EEGLAB structure
-if exist('eegh', 'file')
+% Add command history to EEGLAB structure (skip on internal silent sub-passes so ALLCOM is clean for Pass 2)
+if ~silent_mode && exist('eegh', 'file')
     EEGclean = eegh(com, EEGclean);
 end
 
@@ -1595,6 +1622,7 @@ L_data = cached;
 end
 
 function [refCOV,G_full] = GEDAI_create_refCOV(ref_matrix_type,EEGin,EEGavRef,signal_type,internal_reference)
+persistent interp_cache
 if nargin<5 || isempty(internal_reference), internal_reference='AvgRef'; end
 internal_reference=GEDAI_normalize_reference_mode(internal_reference); G_full=[];
 if isnumeric(ref_matrix_type)
@@ -1634,7 +1662,17 @@ switch lower(char(ref_matrix_type))
     case 'interpolated'
         n=length(EEGavRef.chanlocs);
         if length([EEGavRef.chanlocs.X])~=n || length([EEGavRef.chanlocs.theta])~=n, error('GEDAI:IncompleteChannelLocations','All channels require spatial coordinates.'); end
-        L=GEDAI_load_template_leadfield(); lf=L.leadfield4GEDAI.EEG;
+        L=GEDAI_load_template_leadfield();
+        % Memoize the spherical-spline leadfield projection (pure function of reference, geometry, and template Gain)
+        g_mat = L.leadfield4GEDAI.Gain;
+        g_stride = max(1, floor(numel(g_mat) / 257));
+        cache_key = {char(signal_type), internal_reference, EEGavRef.chanlocs, size(g_mat), g_mat(1:g_stride:end)};
+        if ~isempty(interp_cache) && isequaln(interp_cache.key, cache_key)
+            refCOV = interp_cache.refCOV;
+            G_full = interp_cache.G_full;
+            return;
+        end
+        lf=L.leadfield4GEDAI.EEG;
         if strcmpi(internal_reference, 'AvgRef')
             lf.data = L.leadfield4GEDAI.Gain - mean(L.leadfield4GEDAI.Gain, 1);
             tmp=interp_mont_GEDAI(lf,EEGavRef.chanlocs);
@@ -1644,6 +1682,9 @@ switch lower(char(ref_matrix_type))
             tmp=interp_mont_GEDAI(lf,EEGavRef.chanlocs);
             G_full=GEDAI_apply_leadfield_reference(tmp.data,EEGavRef.chanlocs,internal_reference);
         end
+        refCOV=real((G_full*G_full'+(G_full*G_full')')/2);
+        interp_cache = struct('key', {cache_key}, 'refCOV', refCOV, 'G_full', G_full);
+        return;
     case 'warped'
         n=length(EEGavRef.chanlocs);
         if length([EEGavRef.chanlocs.X])~=n || length([EEGavRef.chanlocs.theta])~=n, error('GEDAI:IncompleteChannelLocations','All channels require spatial coordinates.'); end
