@@ -3,7 +3,8 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
 %
 % Accepts either (C x C x N) diagonal Eval arrays or compact (C x 1 x N)
 % eigenvalue vectors, and caches per-(epoch, num_bad) subspace scores across
-% Brent iterations. (COV is retained in the 10-arg signature for compatibility.)
+% Brent iterations while preserving exact v1.9 SENSAI math (active_mask,
+% valid_mags floor, rank-1 dipolar rhythm guardrail, and 1e-10 quantization).
 
     max_number_of_epochs = 500;
     num_chans = size(refCOV, 1);
@@ -20,13 +21,27 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
     if size(Eval, 1) == num_chans && size(Eval, 2) == num_chans && (num_chans > 1 || ndims(Eval) == 3)
         base_diag = (1 : (num_chans + 1) : num_chans^2)';
         all_indices = base_diag + (0 : num_epochs - 1) * num_chans^2;
-        magnitudes = abs(Eval(all_indices(:)));
+        magnitudes = abs(double(Eval(all_indices(:))));
         all_evals_mat = reshape(magnitudes, num_chans, num_epochs);
     else
-        all_evals_mat = abs(reshape(Eval, num_chans, num_epochs));
+        all_evals_mat = abs(double(reshape(Eval, num_chans, num_epochs)));
         magnitudes = all_evals_mat(:);
     end
-    log_Eig_val_all = log(magnitudes(magnitudes > 0)) + 100;
+
+    tiny = realmin('double');
+    max_mag = max(magnitudes);
+    if max_mag > 0
+        valid_mags = max(magnitudes, max(1e-12 * max_mag, tiny));
+    else
+        valid_mags = magnitudes(magnitudes > 0);
+    end
+
+    if isempty(valid_mags)
+        optimalThreshold = (minThreshold + maxThreshold) / 2;
+        maxSENSAIScore = 0;
+        return;
+    end
+    log_Eig_val_all = log(valid_mags) + 100;
 
     if strcmpi(signal_type, 'meg')
         percentile_threshold = 99;
@@ -35,11 +50,7 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
         percentile_threshold = 98;
         is_meg = false;
     end
-    if isempty(log_Eig_val_all)
-        log_prctile = NaN;
-    else
-        log_prctile = prctile(log_Eig_val_all(:), percentile_threshold);
-    end
+    log_prctile = prctile(log_Eig_val_all(:), percentile_threshold);
 
     M = min(size(evecs_Template_cov, 2), SSI_top_PCs);
     Template_guess = evecs_Template_cov(:, 1:M);
@@ -50,11 +61,17 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
     refCOV_reg = 0.95 * refCOV + 0.05 * reg_val * eye(num_chans, 'like', refCOV);
     refCOV_reg = (refCOV_reg + refCOV_reg') / 2;
     T = refCOV_reg * Template_guess;
-    zero_det = abs(det(Template_guess(1:M, :)));
+
+    % Precompute active_mask per epoch (identical to SENSAI.m)
+    active_mat = false(num_chans, num_epochs);
+    for ep = 1:num_epochs
+        ev_ep = all_evals_mat(:, ep);
+        active_mat(:, ep) = ev_ep > max(1e-7 * max(ev_ep), tiny);
+    end
 
     % Memoize (epoch, num_bad) -> (signal_ssi, noise_ssi) across Brent steps.
-    % Because superlevel sets {ev >= threshold_val} are nested as threshold_val varies,
-    % the count num_bad uniquely identifies which eigenvalue subset is marked bad.
+    % Because superlevel sets {ev >= threshold_val & active_mask} are nested as
+    % threshold_val varies, num_bad uniquely identifies the bad subset.
     cache_sig   = nan(num_epochs, num_chans + 1);
     cache_noise = nan(num_epochs, num_chans + 1);
     sig_dist    = zeros(1, num_epochs);
@@ -69,11 +86,13 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
 
         for ep = 1:num_epochs
             ev = all_evals_mat(:, ep);
-            bad_idx = ev >= threshold_val;
+            act = active_mat(:, ep);
+            bad_idx = (ev >= threshold_val) & act;
             col = sum(bad_idx) + 1;
             if isnan(cache_sig(ep, col))
-                [s_val, n_val] = local_eval_epoch(ev, Evec(:, :, ep), bad_idx, ...
-                    refCOV_reg, T, Template_guess, zero_det, is_meg, M);
+                good_idx = (~bad_idx) & act;
+                [s_val, n_val] = local_eval_epoch(ev, Evec(:, :, ep), bad_idx, good_idx, ...
+                    refCOV_reg, T, Template_guess, is_meg, M);
                 cache_sig(ep, col)   = s_val;
                 cache_noise(ep, col) = n_val;
             end
@@ -81,35 +100,28 @@ function [optimalThreshold, maxSENSAIScore] = SENSAI_fminbnd(minThreshold, maxTh
             noise_dist(ep) = cache_noise(ep, col);
         end
         score = 100 * mean(sig_dist) - noise_multiplier * (100 * mean(noise_dist));
-        obj = -score;
+        % Quantize to 1e-10 so 1-ULP floating differences on flat SENSAI plateaus
+        % do not diverge Brent/golden-section steps across unit scalings.
+        obj = round(-score * 1e10) * 1e-10;
     end
 end
 
-function [sig_ssi, noise_ssi] = local_eval_epoch(ev, V_ep, bad_idx, refCOV_reg, T, Template_guess, zero_det, is_meg, M)
-    num_chans = size(refCOV_reg, 1);
-    num_bad = sum(bad_idx);
-    good_idx = ~bad_idx;
-    num_good = num_chans - num_bad;
+function [sig_ssi, noise_ssi] = local_eval_epoch(ev, V_ep, bad_idx, good_idx, refCOV_reg, T, Template_guess, is_meg, M)
+    num_bad  = sum(bad_idx);
+    num_good = sum(good_idx);
 
-    % Signal subspace similarity
+    % Signal subspace similarity (matches SENSAI.m exactly)
     if num_good >= M
         Vg = V_ep(:, good_idx);
         dg = ev(good_idx);
         [Q1, ~] = qr(refCOV_reg * (Vg * (dg .* (Vg' * T))), 0);
         [Q2, ~] = qr(refCOV_reg * (Vg * (dg .* (Vg' * (refCOV_reg * Q1)))), 0);
         sig_ssi = abs(det(Q2' * Template_guess));
-    elseif num_good > 0
-        Vg_rows = V_ep(:, good_idx)' * refCOV_reg;
-        cov_sig = Vg_rows' * (Vg_rows .* ev(good_idx));
-        cov_sig = (cov_sig + cov_sig') / 2;
-        [Q1, ~] = qr(cov_sig * Template_guess, 0);
-        [Q2, ~] = qr(cov_sig * Q1, 0);
-        sig_ssi = abs(det(Q2' * Template_guess));
     else
-        sig_ssi = zero_det;
+        sig_ssi = 0;
     end
 
-    % Noise subspace similarity
+    % Noise subspace similarity (matches SENSAI.m with Rank-1 Dipolar Rhythm Guardrail)
     if is_meg
         if num_bad > 0
             [Qb, ~] = qr(refCOV_reg * V_ep(:, bad_idx), 0);
@@ -124,21 +136,16 @@ function [sig_ssi, noise_ssi] = local_eval_epoch(ev, V_ep, bad_idx, refCOV_reg, 
             db = ev(bad_idx);
             [Q1, ~] = qr(refCOV_reg * (Vb * (db .* (Vb' * T))), 0);
             [Q2, ~] = qr(refCOV_reg * (Vb * (db .* (Vb' * (refCOV_reg * Q1)))), 0);
-            noise_ssi = abs(det(Q2' * Template_guess));
+            nsi_det = abs(det(Q2' * Template_guess));
+            [Qb, ~] = qr(refCOV_reg * Vb, 0);
+            s_bad = svd(Qb' * Template_guess);
+            noise_ssi = 0.88 * nsi_det + 0.12 * sum(s_bad.^6);
         elseif num_bad > 0
-            Vb_rows = V_ep(:, bad_idx)' * refCOV_reg;
-            cov_n = Vb_rows' * (Vb_rows .* ev(bad_idx));
-            cov_n = (cov_n + cov_n') / 2;
-            if max(abs(cov_n(:))) < 1e-12
-                Y1 = eye(num_chans, M, 'like', refCOV_reg);
-            else
-                Y1 = cov_n * Template_guess;
-            end
-            [Q1, ~] = qr(Y1, 0);
-            [Q2, ~] = qr(cov_n * Q1, 0);
-            noise_ssi = abs(det(Q2' * Template_guess));
+            [Qb, ~] = qr(refCOV_reg * V_ep(:, bad_idx), 0);
+            s_bad = svd(Qb' * Template_guess);
+            noise_ssi = 0.12 * sum(s_bad.^6);
         else
-            noise_ssi = zero_det;
+            noise_ssi = 0;
         end
     end
 end

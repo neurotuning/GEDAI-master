@@ -206,11 +206,25 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
     clear Eval_samp Evec_samp;
     artifact_threshold_out = repmat(artifact_threshold, 1, N_epochs);
 
-    abs_d1 = abs(d_raw_1(:));
-    abs_d2 = abs(d_raw_2(:));
-    T1 = (105 - artifact_threshold) / 100;
-    if any(abs_d1 > 0), lp1 = prctile(log(abs_d1(abs_d1 > 0)) + 100, pct_val); else, lp1 = NaN; end
-    if any(abs_d2 > 0), lp2 = prctile(log(abs_d2(abs_d2 > 0)) + 100, pct_val); else, lp2 = NaN; end
+    tiny = realmin('double');
+    abs_d1_mat = abs(double(d_raw_1));
+    abs_d1 = abs_d1_mat(:);
+    abs_d2 = abs(double(d_raw_2(:)));
+    T1 = (105 - double(artifact_threshold)) / 100;
+    max_d1_all = max(abs_d1);
+    if max_d1_all > 0
+        vm1 = max(abs_d1, max(1e-12 * max_d1_all, tiny));
+        lp1 = prctile(log(vm1) + 100, pct_val);
+    else
+        lp1 = 0;
+    end
+    max_d2_all = max(abs_d2);
+    if max_d2_all > 0
+        vm2 = max(abs_d2, max(1e-12 * max_d2_all, tiny));
+        lp2 = prctile(log(vm2) + 100, pct_val);
+    else
+        lp2 = 0;
+    end
     thresh_clean_1 = exp(T1 * lp1 - 100);
     thresh_clean_2 = exp(T1 * lp2 - 100);
 
@@ -224,18 +238,18 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
         cand_margin = 1e-9;
         neg_tol     = 1e-11;
     end
-    max_d1 = max(abs(d_raw_1), [], 1);
-    max_d2 = max(abs(d_raw_2), [], 1);
+    max_d1 = max(abs_d1_mat, [], 1);
+    max_d2 = max(abs(double(d_raw_2)), [], 1);
     cand_bad_1 = ~(max_d1 < thresh_clean_1 * (1 - cand_margin));
-    has_neg_1  = min(d_raw_1, [], 1) < -neg_tol * max(max_d1, 1e-300);
+    has_neg_1  = min(double(d_raw_1), [], 1) < -neg_tol * max(max_d1, 1e-300);
+    low_rank_1 = sum(abs_d1_mat > max(2e-7 * max_d1, tiny), 1) < M_proj;
     bad_ep_2   = find(~(max_d2 < thresh_clean_2 * (1 - cand_margin)));
-    clear d_raw_1 d_raw_2 abs_d1 abs_d2 max_d1 max_d2;
+    clear d_raw_1 d_raw_2 abs_d1 abs_d2 abs_d1_mat max_d1 max_d2;
 
     % Pass 2a: Stream 1 SENSAI score + exact windowed Stream 1 reconstruction
     cleaned_data = zeros(C, pnts_original, 'like', eeg_data);
     any_removed = false;
     T_ref = refCOV_reg * Template_guess;
-    zero_det = abs(det(Template_guess(1:M_proj, :)));
     sig_dist   = zeros(1, N_epochs);
     noise_dist = zeros(1, N_epochs);
 
@@ -245,8 +259,8 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
         X_3d = local_get_epochs(eeg_data, pad_tail, pnts_original, 0, epoch_samples, ep1, ep2);
         Xc = X_3d - mean(X_3d, 2);
 
-        % When num_bad == 0 and d >= 0, B*V*D*V'*B == A = (Xc*Xc')/denom is an exact algebraic identity
-        clean_fast = (~is_single_in) & (~cand_bad_1(ep1:ep2)) & (~has_neg_1(ep1:ep2));
+        % When num_bad == 0, d >= 0, and >= M_proj active modes, B*V*D*V'*B == A = (Xc*Xc')/denom is exact
+        clean_fast = (~is_single_in) & (~cand_bad_1(ep1:ep2)) & (~has_neg_1(ep1:ep2)) & (~low_rank_1(ep1:ep2));
         exact_mask = ~clean_fast;
 
         if any(clean_fast)
@@ -263,9 +277,7 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
                 [Q2_k, ~] = qr(Y2(:, :, k), 0);
                 sig_dist(ep1 + cf_pos(k) - 1) = abs(det(Q2_k' * Template_guess));
             end
-            if ~is_meg
-                noise_dist(ep1 + cf_pos - 1) = zero_det;
-            end
+            % Zero components removed -> noise_dist == 0 (matches v1.9 SENSAI.m)
         end
 
         if any(exact_mask)
@@ -277,10 +289,10 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
                 ck = cov(X_ep');
                 ck = (ck + ck') / 2;
                 [Vk, Dk] = eig(ck, refCOV_reg, 'chol');
-                ev_k = abs(diag(Dk));
+                ev_k = abs(double(diag(Dk)));
 
                 [sig_dist(ep), noise_dist(ep)] = local_sensai_epoch( ...
-                    ev_k, Vk, thresh_clean_1, refCOV_reg, T_ref, Template_guess, zero_det, is_meg, M_proj);
+                    ev_k, Vk, thresh_clean_1, refCOV_reg, T_ref, Template_guess, is_meg, M_proj);
 
                 bad_cols = ~(ev_k < thresh_clean_1);
                 if any(bad_cols)
@@ -379,13 +391,15 @@ function X_3d = local_get_epochs(eeg_data, pad_tail, pnts_original, offset, epoc
     end
 end
 
-function [s_val, n_val] = local_sensai_epoch(ev, V, thr_val, refCOV_reg, T_ref, Template_guess, zero_det, is_meg, M)
-    % Matches SENSAI.m (>= keeps all components as signal when thr_val is NaN)
-    C = size(V, 1);
-    bad_idx = ev >= thr_val;
-    num_bad = sum(bad_idx);
-    good_idx = ~bad_idx;
-    num_good = C - num_bad;
+function [s_val, n_val] = local_sensai_epoch(ev, V, thr_val, refCOV_reg, T_ref, Template_guess, is_meg, M)
+    % Exact rank-safe v1.9 SENSAI epoch score (matches SENSAI.m & SENSAI_fminbnd.m)
+    tiny = realmin('double');
+    ev_d = double(ev);
+    active_mask = ev_d > max(1e-7 * max(ev_d), tiny);
+    bad_idx  = (ev_d >= thr_val) & active_mask;
+    good_idx = (~bad_idx) & active_mask;
+    num_bad  = sum(bad_idx);
+    num_good = sum(good_idx);
 
     if num_good >= M
         Vg = V(:, good_idx);
@@ -395,17 +409,8 @@ function [s_val, n_val] = local_sensai_epoch(ev, V, thr_val, refCOV_reg, T_ref, 
         Y2 = refCOV_reg * (Vg * (dg .* (Vg' * (refCOV_reg * Q1))));
         [Qs, ~] = qr(Y2, 0);
         s_val = abs(det(Qs' * Template_guess));
-    elseif num_good > 0
-        Vg = V(:, good_idx);
-        dg = ev(good_idx);
-        Vr = Vg' * refCOV_reg;
-        cs = Vr' * (Vr .* dg);
-        cs = (cs + cs') / 2;
-        [Q1, ~] = qr(cs * Template_guess, 0);
-        [Qs, ~] = qr(cs * Q1, 0);
-        s_val = abs(det(Qs' * Template_guess));
     else
-        s_val = zero_det;
+        s_val = 0;
     end
 
     if is_meg
@@ -424,23 +429,16 @@ function [s_val, n_val] = local_sensai_epoch(ev, V, thr_val, refCOV_reg, T_ref, 
             [Q1, ~] = qr(Y1, 0);
             Y2 = refCOV_reg * (Vb * (db .* (Vb' * (refCOV_reg * Q1))));
             [Qn, ~] = qr(Y2, 0);
-            n_val = abs(det(Qn' * Template_guess));
+            nsi_det = abs(det(Qn' * Template_guess));
+            [Qb, ~] = qr(refCOV_reg * Vb, 0);
+            s_bad = svd(Qb' * Template_guess);
+            n_val = 0.88 * nsi_det + 0.12 * sum(s_bad .^ 6);
         elseif num_bad > 0
-            Vb = V(:, bad_idx);
-            db = ev(bad_idx);
-            Vr = Vb' * refCOV_reg;
-            cn = Vr' * (Vr .* db);
-            cn = (cn + cn') / 2;
-            if max(abs(cn(:))) < 1e-12
-                Y1 = eye(C, M, 'like', cn);
-            else
-                Y1 = cn * Template_guess;
-            end
-            [Q1, ~] = qr(Y1, 0);
-            [Qn, ~] = qr(cn * Q1, 0);
-            n_val = abs(det(Qn' * Template_guess));
+            [Qb, ~] = qr(refCOV_reg * V(:, bad_idx), 0);
+            s_bad = svd(Qb' * Template_guess);
+            n_val = 0.12 * sum(s_bad .^ 6);
         else
-            n_val = zero_det;
+            n_val = 0;
         end
     end
 end
@@ -645,7 +643,6 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
     M_proj = min(size(evecs_Template_cov, 2), SSI_top_PCs);
     Template_guess = evecs_Template_cov(:, 1:M_proj);
     T_ref = refCOV_reg * Template_guess;
-    zero_det = abs(det(Template_guess(1:M_proj, :)));
     mean_thresh = mean(artifact_threshold_array);
 
     if isinf(smoothing_window_seconds)
@@ -681,16 +678,19 @@ function [cleaned_data, artifacts_data, SENSAI_score, artifact_threshold_out, EN
             cleaned_1(:, s1:s2)   = cl_c;
             artifacts_1(:, s1:s2) = ar_c;
 
-            pos_ev = ev_chunk(ev_chunk > 0);
-            if ~isempty(pos_ev)
-                thr_c = ((105 - mean_thresh) / 100) * prctile(log(pos_ev(:)) + 100, pct_val);
+            tiny_c = realmin('double');
+            ev_d_all = abs(double(ev_chunk(:)));
+            max_ev_c = max(ev_d_all);
+            if max_ev_c > 0
+                vm_c = max(ev_d_all, max(1e-12 * max_ev_c, tiny_c));
+                thr_c = ((105 - mean_thresh) / 100) * prctile(log(vm_c) + 100, pct_val);
             else
-                thr_c = 0; % exp(0 - 100) when no positive eigenvalues are present
+                thr_c = 0;
             end
             thr_val_c = exp(thr_c - 100);
             for i = 1:c_len
                 [sig_dist(c_start + i - 1), noise_dist(c_start + i - 1)] = local_sensai_epoch( ...
-                    ev_chunk(:, i), Evec_c(:, :, i), thr_val_c, refCOV_reg, T_ref, Template_guess, zero_det, is_meg, M_proj);
+                    ev_chunk(:, i), Evec_c(:, :, i), thr_val_c, refCOV_reg, T_ref, Template_guess, is_meg, M_proj);
             end
         end
         SENSAI_score = 100 * mean(sig_dist) - noise_multiplier * (100 * mean(noise_dist));

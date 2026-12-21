@@ -46,9 +46,22 @@ Template_guess = evecs_Template_cov(:, 1:M);
 base_diag = (1 : (num_chans + 1) : num_chans^2)';
 all_indices = base_diag + (0 : num_epochs-1) * num_chans^2;
 all_diagonals = Eval(all_indices(:));
-magnitudes = abs(all_diagonals);
+magnitudes = abs(double(all_diagonals));
 all_evals_mat = reshape(magnitudes, num_chans, num_epochs);
-log_Eig_val_all = log(magnitudes(magnitudes > 0)) + 100;
+max_mag = max(magnitudes);
+tiny = realmin('double');
+if max_mag > 0
+    valid_mags = max(magnitudes, max(1e-12 * max_mag, tiny));
+else
+    valid_mags = magnitudes(magnitudes > 0);
+end
+if isempty(valid_mags)
+    SIGNAL_subspace_similarity = 0;
+    NOISE_subspace_similarity = 0;
+    SENSAI_score = 0;
+    return;
+end
+log_Eig_val_all = log(valid_mags) + 100;
 
 correction_factor = 1.00;
 T1 = correction_factor * (105 - artifact_threshold) / 100;
@@ -73,13 +86,14 @@ T = refCOV_reg * Template_guess;
 
 SIGNAL_subspace_similarity_distribution = zeros(1, num_epochs);
 NOISE_subspace_similarity_distribution = zeros(1, num_epochs);
-tol = 1e-12;
+tol = tiny;
 
 for epoch = 1:num_epochs
     current_evals = all_evals_mat(:, epoch);
-    bad_indices = current_evals >= threshold_val;
+    active_mask = current_evals > max(1e-7 * max(current_evals), tol);
+    bad_indices = (current_evals >= threshold_val) & active_mask;
     num_bad = sum(bad_indices);
-    good_indices = ~bad_indices;
+    good_indices = (~bad_indices) & active_mask;
     num_good = sum(good_indices);
 
     % --- SIGNAL SUBSPACE ---
@@ -93,22 +107,9 @@ for epoch = 1:num_epochs
         Y2_sig = refCOV_reg * (Evec_good * (d_good .* (Evec_good' * T_sig)));
         [evecs_signal, ~] = qr(Y2_sig, 0);
         SIGNAL_subspace_similarity_distribution(epoch) = abs(det(evecs_signal' * Template_guess));
-    elseif num_good > 0
-        % Fallback for rank-deficient signal
-        Evec_good = Evec(:, good_indices, epoch);
-        d_good = current_evals(good_indices);
-        V_good_rows = Evec_good' * refCOV_reg;
-        cov_signal = V_good_rows' * (V_good_rows .* d_good);
-        cov_signal = (cov_signal + cov_signal') / 2;
-        Y1_sig = cov_signal * Template_guess;
-        [Q1_sig, ~] = qr(Y1_sig, 0);
-        Y2_sig = cov_signal * Q1_sig;
-        [evecs_signal, ~] = qr(Y2_sig, 0);
-        SIGNAL_subspace_similarity_distribution(epoch) = abs(det(evecs_signal' * Template_guess));
     else
-        % No good components
-        evecs_signal = eye(num_chans, M);
-        SIGNAL_subspace_similarity_distribution(epoch) = abs(det(evecs_signal' * Template_guess));
+        % Fewer than M active signal components span zero M-dimensional volume
+        SIGNAL_subspace_similarity_distribution(epoch) = 0;
     end
 
     % --- NOISE SUBSPACE ---
@@ -126,9 +127,11 @@ for epoch = 1:num_epochs
             NOISE_subspace_similarity_distribution(epoch) = 0;
         end
     else
-        % Subspace Volume Determinant (Optimal for EEG):
-        % Uses 3D volume overlap so multi-component broadband artifacts
-        % (EOG + EMG + NOISE) are thoroughly filtered without penalty accumulation.
+        % Subspace Volume Determinant + Rank-1 Dipolar Rhythm Guardrail (Optimal for EEG):
+        % Combines 3D volume overlap (for multi-component EOG + EMG + NOISE)
+        % with a rank-1 dipolar energy-fraction term sum(s.^6) so rank-1/rank-2
+        % physiological rhythms (e.g., high-power posterior alpha) are not
+        % invisible to the 3D determinant when num_bad < 3.
         if num_bad >= M
             % Fast associative path
             Evec_bad = Evec(:, bad_indices, epoch);
@@ -138,28 +141,21 @@ for epoch = 1:num_epochs
             T_noise = refCOV_reg * Q1_noise;
             Y2_noise = refCOV_reg * (Evec_bad * (d_bad .* (Evec_bad' * T_noise)));
             [evecs_noise, ~] = qr(Y2_noise, 0);
-            NOISE_subspace_similarity_distribution(epoch) = abs(det(evecs_noise' * Template_guess));
+            nsi_det = abs(det(evecs_noise' * Template_guess));
+            P_bad = refCOV_reg * Evec_bad;
+            [Q_bad, ~] = qr(P_bad, 0);
+            s_bad = svd(Q_bad' * Template_guess);
+            NOISE_subspace_similarity_distribution(epoch) = 0.88 * nsi_det + 0.12 * sum(s_bad.^6);
         elseif num_bad > 0
-            % Fallback for rank-deficient noise
+            % Rank-deficient noise subspace (< M): no M-dim volume term, keep dipolar guardrail
             Evec_bad = Evec(:, bad_indices, epoch);
-            d_bad = current_evals(bad_indices);
-            V_bad_rows = Evec_bad' * refCOV_reg;
-            cov_noise = V_bad_rows' * (V_bad_rows .* d_bad);
-            cov_noise = (cov_noise + cov_noise') / 2;
-            
-            if max(abs(cov_noise(:))) < tol
-                Y1_noise = eye(num_chans, M);
-            else
-                Y1_noise = cov_noise * Template_guess;
-            end
-            [Q1_noise, ~] = qr(Y1_noise, 0);
-            Y2_noise = cov_noise * Q1_noise;
-            [evecs_noise, ~] = qr(Y2_noise, 0);
-            NOISE_subspace_similarity_distribution(epoch) = abs(det(evecs_noise' * Template_guess));
+            P_bad = refCOV_reg * Evec_bad;
+            [Q_bad, ~] = qr(P_bad, 0);
+            s_bad = svd(Q_bad' * Template_guess);
+            NOISE_subspace_similarity_distribution(epoch) = 0.12 * sum(s_bad.^6);
         else
-            % No bad components
-            evecs_noise = eye(num_chans, M);
-            NOISE_subspace_similarity_distribution(epoch) = abs(det(evecs_noise' * Template_guess));
+            % Zero components removed -> zero noise subspace penalty
+            NOISE_subspace_similarity_distribution(epoch) = 0;
         end
     end
 end
